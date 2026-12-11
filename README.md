@@ -111,6 +111,10 @@ Files are stored as `web/…` (the last component of `--path`). Re-run for each
 project you want in the workspace index. Plain `engram index` still walks the
 whole workspace with unprefixed paths.
 
+#### Upgrading
+
+Call edges are built when a file is indexed. After upgrading Engram, an existing index keeps the call edges it already has, including the noise edges older versions drew from `items.push(...)`-style member calls to the first function of the same name in the repo. Those edges only change when their file changes. To refresh them right away, run `engram index --force`.
+
 ### Step C — Ask the repo
 
 ```bash

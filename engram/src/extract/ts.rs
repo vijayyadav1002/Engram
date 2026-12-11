@@ -153,6 +153,7 @@ pub fn extract(source: &str, lang: TsLang) -> Extraction {
                 dst_name: dst,
                 kind: EdgeKind::Call,
                 confidence: Confidence::Low,
+                member: is_member_callee(callee_node),
             });
         }
     }
@@ -193,12 +194,20 @@ fn module_symbol(root: Node<'_>) -> ExtractedSymbol {
     }
 }
 
+/// `obj.name(...)` captures `name` as a property of a member expression.
+fn is_member_callee(callee: Node<'_>) -> bool {
+    callee
+        .parent()
+        .is_some_and(|p| p.kind() == "member_expression")
+}
+
 fn import_edge(dst_name: String) -> ExtractedEdge {
     ExtractedEdge {
         src_name: FILE_MODULE.into(),
         dst_name,
         kind: EdgeKind::Import,
         confidence: Confidence::High,
+        member: false,
     }
 }
 

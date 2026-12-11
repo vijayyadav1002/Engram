@@ -104,6 +104,7 @@ pub fn extract(source: &str) -> Extraction {
                     dst_name: iface,
                     kind: EdgeKind::Import,
                     confidence: Confidence::High,
+                    member: false,
                 });
             }
             continue;
@@ -202,6 +203,7 @@ pub fn extract(source: &str) -> Extraction {
                     dst_name: dst,
                     kind: EdgeKind::Call,
                     confidence: Confidence::Low,
+                    member: false,
                 });
             }
             continue;
@@ -230,6 +232,7 @@ pub fn extract(source: &str) -> Extraction {
                         dst_name: on_type,
                         kind: EdgeKind::Import,
                         confidence: Confidence::High,
+                        member: false,
                     });
                 }
             }

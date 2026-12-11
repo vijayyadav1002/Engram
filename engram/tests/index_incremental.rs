@@ -188,6 +188,92 @@ fn common_method_is_not_linked_across_files() {
     );
 }
 
+fn call_edge(db: &Store, caller: &str, callee: &str) -> Option<engram::store::NeighborHit> {
+    db.lookup_symbols_exact(caller, 10)
+        .unwrap()
+        .into_iter()
+        .flat_map(|h| db.neighbors(h.id, 40).unwrap())
+        .find(|n| n.kind == EdgeKind::Call && n.dst_name == callee && n.src_name == caller)
+}
+
+#[test]
+fn bare_ubiquitous_call_still_links_across_files() {
+    // Repro A: `parse("{}")` is a plain function call, not `x.parse()`.
+    let root = setup();
+    fs::write(
+        root.join("src/auth/desk.ts"),
+        "export function parse(raw: string) { return raw }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth/frontdesk.ts"),
+        "export function openDesk() { return parse(\"{}\") }\n",
+    )
+    .unwrap();
+    index_repo(&root, false).unwrap();
+    let db = Store::open_read(&root.join(".engram/index.sqlite")).unwrap();
+    let edge = call_edge(&db, "openDesk", "parse").expect("bare parse() keeps its edge");
+    assert_eq!(edge.confidence, Confidence::Low);
+    assert!(edge.dst_path.ends_with("desk.ts"), "{}", edge.dst_path);
+}
+
+#[test]
+fn python_imported_ubiquitous_call_links() {
+    // Repro B: `from lib.pyparse import parse; parse(s)`.
+    let root = setup();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::write(root.join("lib/pyparse.py"), "def parse(s):\n    return s\n").unwrap();
+    fs::write(
+        root.join("src/app.py"),
+        "from lib.pyparse import parse\n\ndef run(s):\n    return parse(s)\n",
+    )
+    .unwrap();
+    index_repo(&root, false).unwrap();
+    let db = Store::open_read(&root.join(".engram/index.sqlite")).unwrap();
+    let edge = call_edge(&db, "run", "parse").expect("imported parse() keeps its edge");
+    assert!(
+        edge.dst_path.ends_with("lib/pyparse.py"),
+        "{}",
+        edge.dst_path
+    );
+}
+
+#[test]
+fn python_attribute_call_is_still_filtered() {
+    let root = setup();
+    fs::create_dir_all(root.join("lib")).unwrap();
+    fs::write(root.join("lib/pyparse.py"), "def parse(s):\n    return s\n").unwrap();
+    fs::write(
+        root.join("src/app.py"),
+        "def run(s):\n    return json.parse(s)\n",
+    )
+    .unwrap();
+    index_repo(&root, false).unwrap();
+    let db = Store::open_read(&root.join(".engram/index.sqlite")).unwrap();
+    assert!(
+        call_edge(&db, "run", "parse").is_none(),
+        "json.parse is not lib/pyparse.parse"
+    );
+}
+
+#[test]
+fn imported_name_keeps_member_call_edge() {
+    let root = setup();
+    fs::write(
+        root.join("src/auth/desk.ts"),
+        "export function parse(raw: string) { return raw }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth/useparse.ts"),
+        "import { parse } from \"./desk\";\nexport function viaImport(h: any) { return h.parse(\"{}\") }\n",
+    )
+    .unwrap();
+    index_repo(&root, false).unwrap();
+    let db = Store::open_read(&root.join(".engram/index.sqlite")).unwrap();
+    assert!(call_edge(&db, "viaImport", "parse").is_some());
+}
+
 #[test]
 fn name_only_call_is_low() {
     let root = setup();

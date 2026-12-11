@@ -199,7 +199,9 @@ FTS hits whose file has a symbol whose name contains a basename/FTS/symbol token
 
 Git item: `path` = `git://<full sha>`, `kind` = `commit`, `symbol` = 7-char sha, `text` = `{subject}\n\n{body}`. ADR item: real file path, `kind` = `decision`, disk re-read like code. `commit_files` never become items.
 
-`why` tags on items: `exact_symbol`, `prefix_symbol`, `path_basename`, `fts`, `import_neighbor`, `call_neighbor`, `heading`, `selector`, `path_hint`, `commit`, `commit_fts`, `commit_path`, `decision`, `supersedes_neighbor`, and optionally `palace`.
+`why` tags on items: `exact_symbol`, `prefix_symbol`, `alias`, `path_basename`, `fts`, `import_neighbor`, `call_neighbor`, `heading`, `selector`, `path_hint`, `commit`, `commit_fts`, `commit_path`, `decision`, `supersedes_neighbor`, and optionally `palace`.
+
+`alias` marks symbols found through the small alias table (for example `authentication` also probes `auth`, `session`, `token`, `verify`, `login`, `credential`). An alias matches only a whole word or camelCase / snake_case part of the name, never a substring (`authorName` is not an `auth` hit), and alias hits score below real matches. A symbol that starts with the user's own alias-table word (`loginUser` for `login`) is a real match and keeps `prefix_symbol`.
 
 Bare FTS hits with no heading become a span of the first **40 lines** of the file.
 
