@@ -218,6 +218,7 @@ fn supersedes_edges(source: &str, src_name: &str) -> Vec<ExtractedEdge> {
             dst_name: format!("ADR-{num}"),
             kind: EdgeKind::Supersedes,
             confidence: Confidence::Low,
+            member: false,
         });
     }
     for caps in md_link_re().captures_iter(source) {
@@ -235,6 +236,7 @@ fn supersedes_edges(source: &str, src_name: &str) -> Vec<ExtractedEdge> {
             dst_name,
             kind: EdgeKind::Supersedes,
             confidence: Confidence::Low,
+            member: false,
         });
     }
     edges

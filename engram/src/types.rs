@@ -145,6 +145,8 @@ pub struct ExtractedEdge {
     pub dst_name: String,
     pub kind: EdgeKind,
     pub confidence: Confidence,
+    /// Call edges only: the callee was reached through `obj.name(...)`, not a bare `name(...)`.
+    pub member: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

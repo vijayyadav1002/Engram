@@ -404,6 +404,32 @@ impl Store {
         collect_hits(rows)
     }
 
+    /// Symbols whose name contains `needle` anywhere (case-insensitive). Callers narrow
+    /// the candidates to whole words themselves.
+    pub fn lookup_symbols_containing(
+        &self,
+        needle: &str,
+        limit: usize,
+    ) -> Result<Vec<SymbolHit>, Error> {
+        let pattern = like_contains(needle);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT s.id, s.file_id, f.path, s.name, s.kind,
+                        s.start_line, s.end_line, s.start_byte, s.end_byte, s.signature
+                 FROM symbols s
+                 JOIN files f ON f.id = s.file_id
+                 WHERE s.name LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                 ORDER BY s.id
+                 LIMIT ?2",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![pattern, limit as i64], map_symbol_hit)
+            .map_err(map_db)?;
+        collect_hits(rows)
+    }
+
     pub fn lookup_symbols_prefix(
         &self,
         prefix: &str,
@@ -922,6 +948,12 @@ where
         out.push(row.map_err(map_db)?);
     }
     Ok(out)
+}
+
+fn like_contains(needle: &str) -> String {
+    let mut s = like_prefix(needle);
+    s.insert(0, '%');
+    s
 }
 
 fn like_prefix(prefix: &str) -> String {

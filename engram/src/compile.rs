@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 pub const CAP_SYMBOLS: usize = 50;
 pub const CAP_FTS: usize = 30;
+const ALIAS_CANDIDATES: usize = 500;
 pub const CAP_NEIGHBORS: usize = 40;
 pub const DEFAULT_BUDGET: u32 = 3000;
 pub const MAX_JSON_BYTES: usize = 16_384;
@@ -98,15 +99,29 @@ pub fn get_context_with(
 ) -> Result<ContextPackage, Error> {
     let store = Store::open_read(&root.join(".engram/index.sqlite"))?;
     let plan = plan_query(query);
+    let aliases = alias_probes(&plan);
+    let alias_words = aliases.all();
 
     let tagged = collect_symbols_tagged(&store, &plan.symbol_terms, CAP_SYMBOLS)?;
-    let symbol_hits: Vec<SymbolHit> = tagged.iter().map(|(h, _)| h.clone()).collect();
+    let seen_ids: HashSet<i64> = tagged.iter().map(|(hit, _)| hit.id).collect();
+    let alias_syms =
+        collect_alias_symbols(&store, &aliases, &seen_ids, CAP_SYMBOLS - tagged.len())?;
+    let mut symbol_hits: Vec<SymbolHit> = tagged.iter().map(|(h, _)| h.clone()).collect();
+    // Neighbours expand only from real matches; related-word hits must not pull in
+    // edges that outrank them.
+    symbol_hits.extend(
+        alias_syms
+            .iter()
+            .filter(|a| a.prefix)
+            .map(|a| a.hit.clone()),
+    );
     let mut by_id: HashMap<i64, SymbolHit> = HashMap::new();
     for h in &symbol_hits {
         by_id.insert(h.id, h.clone());
     }
     let accepted_ids: HashSet<i64> = by_id.keys().copied().collect();
 
+    let alias_only = alias_syms.iter().filter(|a| !a.prefix).count();
     let fts_hits = collect_fts(&store, &plan)?;
     let (neighbor_cands, mut neighbor_edges) = collect_neighbors(&store, &symbol_hits, &mut by_id)?;
 
@@ -118,6 +133,13 @@ pub fn get_context_with(
     let mut spans: Vec<SpanCand> = Vec::new();
     for (h, exact) in &tagged {
         spans.push(span_from_symbol(h, why_for_symbol(h, *exact)));
+    }
+    for a in &alias_syms {
+        let mut why = BTreeSet::new();
+        why.insert(if a.prefix { "prefix_symbol" } else { "alias" }.to_string());
+        let mut span = span_from_symbol(&a.hit, why);
+        span.alias_hits = a.words;
+        spans.push(span);
     }
     for (h, n) in &neighbor_cands {
         let mut why = BTreeSet::new();
@@ -142,7 +164,7 @@ pub fn get_context_with(
 
     for (idx, hit) in fts_hits.iter().enumerate() {
         let fts_norm = 1.0 / (1.0 + idx as f64);
-        let file_spans = fts_spans_for_hit(&store, hit, fts_norm, &plan, &fts_terms)?;
+        let file_spans = fts_spans_for_hit(&store, hit, fts_norm, &plan, &fts_terms, &alias_words)?;
         if file_spans.iter().any(|s| s.symbol.is_some()) {
             spans.extend(file_spans);
             continue;
@@ -249,7 +271,8 @@ pub fn get_context_with(
         .map(|s| s.path.as_str())
         .collect::<HashSet<_>>()
         .len() as u32;
-    let symbols_considered = accepted_ids.len() as u32 + neighbor_cands.len() as u32;
+    let symbols_considered =
+        accepted_ids.len() as u32 + alias_only as u32 + neighbor_cands.len() as u32;
 
     let mut first_pass = Vec::new();
     let mut overflow = Vec::new();
@@ -273,7 +296,14 @@ pub fn get_context_with(
                 continue;
             }
             let fts_norm = 1.0 / (1.0 + idx as f64);
-            extra.extend(fts_spans_for_hit(&store, hit, fts_norm, &plan, &qtokens)?);
+            extra.extend(fts_spans_for_hit(
+                &store,
+                hit,
+                fts_norm,
+                &plan,
+                &qtokens,
+                &[],
+            )?);
         }
         for s in &mut extra {
             if qtokens.iter().any(|t| stem_matches_token(&s.path, t)) {
@@ -377,6 +407,8 @@ struct SpanCand {
     fts_norm: f64,
     neighbor_high: bool,
     neighbor_low: bool,
+    /// Distinct alias words found in the symbol name (0 unless the span is an alias hit).
+    alias_hits: u32,
     score: f64,
     prequoted: Option<String>,
 }
@@ -474,6 +506,7 @@ fn fts_spans_for_hit(
     fts_norm: f64,
     plan: &QueryPlan,
     match_terms: &[String],
+    aliases: &[String],
 ) -> Result<Vec<SpanCand>, Error> {
     let file_syms = store.lookup_symbols_in_path(&hit.path, CAP_SYMBOLS)?;
     let mut out = Vec::new();
@@ -487,6 +520,14 @@ fn fts_spans_for_hit(
                     .to_ascii_lowercase()
                     .contains(&t.to_ascii_lowercase())
         }) {
+            let alias_hits = alias_word_hits(&h.name, aliases);
+            if alias_hits > 0 {
+                let mut why = BTreeSet::new();
+                why.insert("alias".to_string());
+                let mut span = span_from_symbol(h, why);
+                span.alias_hits = alias_hits;
+                out.push(span);
+            }
             continue;
         }
         let exact = plan
@@ -512,6 +553,7 @@ fn fts_spans_for_hit(
             fts_norm,
             neighbor_high: false,
             neighbor_low: false,
+            alias_hits: 0,
             score: 0.0,
             prequoted: None,
         });
@@ -548,6 +590,214 @@ fn push_unique(out: &mut Vec<String>, item: String) {
     if !out.iter().any(|e| e == &item) {
         out.push(item);
     }
+}
+
+/// Words probed in addition to the plan when the question uses a word the code
+/// usually does not (`authentication` -> `auth`, `verify`, ...).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AliasProbes {
+    /// Query words that have alias entries. Code names rarely contain them as a
+    /// separate FTS token (`loginUser`), so they are probed as whole words too.
+    own: Vec<String>,
+    /// Related words from the alias table. Their hits always rank below real matches.
+    related: Vec<String>,
+}
+
+impl AliasProbes {
+    fn is_empty(&self) -> bool {
+        self.own.is_empty() && self.related.is_empty()
+    }
+
+    fn all(&self) -> Vec<String> {
+        let mut out = self.own.clone();
+        for word in &self.related {
+            push_unique(&mut out, word.clone());
+        }
+        out
+    }
+}
+
+fn alias_probes(plan: &QueryPlan) -> AliasProbes {
+    const TABLE: &[(&str, &[&str])] = &[
+        (
+            "authentication",
+            &["auth", "session", "token", "verify", "login", "credential"],
+        ),
+        (
+            "authenticate",
+            &["auth", "session", "token", "verify", "login", "credential"],
+        ),
+        (
+            "authenticated",
+            &["auth", "session", "token", "verify", "login", "credential"],
+        ),
+        ("auth", &["session", "token", "verify", "login"]),
+        ("login", &["auth", "session", "signin"]),
+        ("signin", &["auth", "session", "login"]),
+        ("websocket", &["socket"]),
+        ("websockets", &["socket", "websocket"]),
+    ];
+    let mut seeds = Vec::new();
+    for term in &plan.symbol_terms {
+        push_unique(&mut seeds, term.to_ascii_lowercase());
+    }
+    for word in plan.fts_query.split_whitespace() {
+        push_unique(&mut seeds, word.to_ascii_lowercase());
+    }
+    let mut probes = AliasProbes::default();
+    let is_plan_term = |word: &str| {
+        plan.symbol_terms
+            .iter()
+            .any(|term| term.eq_ignore_ascii_case(word))
+    };
+    for seed in &seeds {
+        for (key, vals) in TABLE {
+            if seed != key {
+                continue;
+            }
+            if !is_plan_term(key) {
+                push_unique(&mut probes.own, (*key).to_string());
+            }
+            for val in *vals {
+                push_unique(&mut probes.related, (*val).to_string());
+            }
+        }
+    }
+    let own = probes.own.clone();
+    probes
+        .related
+        .retain(|word| !own.contains(word) && !is_plan_term(word));
+    probes
+}
+
+/// Lowercased words of an identifier: splits on `_`, `-`, `.` and on camelCase
+/// boundaries (`verifyToken` -> verify, token; `HTTPServer` -> http, server).
+fn name_words(name: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for chunk in name.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let chars: Vec<char> = chunk.chars().collect();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let (prev, cur) = (chars[i - 1], chars[i]);
+            let next_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            let boundary = (prev.is_ascii_lowercase() || prev.is_ascii_digit())
+                && cur.is_ascii_uppercase()
+                || prev.is_ascii_uppercase() && cur.is_ascii_uppercase() && next_lower;
+            if boundary {
+                words.push(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                );
+                start = i;
+            }
+        }
+        if start < chars.len() {
+            words.push(
+                chars[start..]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase(),
+            );
+        }
+    }
+    words
+}
+
+/// True when `alias` is a whole word of `name`, or equals a run of adjacent words
+/// (`signIn` matches `signin`). Substrings inside a word never match.
+fn alias_matches_name(words: &[String], alias: &str) -> bool {
+    alias_run_matches(words, alias, false)
+}
+
+/// Like `alias_matches_name`; with `from_start` the run must begin at the first word,
+/// i.e. `alias` is a true prefix of the name (`loginUser` for `login`, not `useLogin`).
+fn alias_run_matches(words: &[String], alias: &str, from_start: bool) -> bool {
+    let alias = alias.to_ascii_lowercase();
+    if alias.is_empty() {
+        return false;
+    }
+    let last_start = if from_start { 1 } else { words.len() };
+    (0..last_start.min(words.len())).any(|start| {
+        let mut joined = String::new();
+        for word in &words[start..] {
+            joined.push_str(word);
+            if joined == alias {
+                return true;
+            }
+            if joined.len() >= alias.len() {
+                break;
+            }
+        }
+        false
+    })
+}
+
+/// How many distinct aliases match `name` as whole words.
+fn alias_word_hits(name: &str, aliases: &[String]) -> u32 {
+    if aliases.is_empty() {
+        return 0;
+    }
+    let words = name_words(name);
+    aliases
+        .iter()
+        .filter(|alias| alias_matches_name(&words, alias))
+        .count() as u32
+}
+
+/// Symbols that contain a probe word as a whole word, best first. Skips ids already
+/// found by real matches. `prefix` marks hits where one of the query's own words is a
+/// true prefix of the name; those count as real matches.
+struct AliasSymbol {
+    hit: SymbolHit,
+    words: u32,
+    prefix: bool,
+}
+
+fn collect_alias_symbols(
+    store: &Store,
+    probes: &AliasProbes,
+    skip: &HashSet<i64>,
+    cap: usize,
+) -> Result<Vec<AliasSymbol>, Error> {
+    if probes.is_empty() || cap == 0 {
+        return Ok(Vec::new());
+    }
+    let all = probes.all();
+    let mut found: HashMap<i64, SymbolHit> = HashMap::new();
+    for word in &all {
+        for hit in store.lookup_symbols_containing(word, ALIAS_CANDIDATES)? {
+            if !skip.contains(&hit.id) && alias_matches_name(&name_words(&hit.name), word) {
+                found.entry(hit.id).or_insert(hit);
+            }
+        }
+    }
+    let mut out: Vec<AliasSymbol> = found
+        .into_values()
+        .map(|hit| {
+            let words = name_words(&hit.name);
+            let prefix = probes
+                .own
+                .iter()
+                .any(|own| alias_run_matches(&words, own, true));
+            let n = alias_word_hits(&hit.name, &all);
+            AliasSymbol {
+                hit,
+                words: n,
+                prefix,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.prefix
+            .cmp(&a.prefix)
+            .then_with(|| b.words.cmp(&a.words))
+            .then_with(|| a.hit.name.cmp(&b.hit.name))
+            .then_with(|| a.hit.path.cmp(&b.hit.path))
+    });
+    out.truncate(cap);
+    Ok(out)
 }
 
 fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<Vec<FtsHit>, Error> {
@@ -893,6 +1143,7 @@ fn collect_commits(
             fts_norm,
             neighbor_high: false,
             neighbor_low: false,
+            alias_hits: 0,
             score: 0.0,
             prequoted: Some(prequoted),
         });
@@ -930,6 +1181,7 @@ fn span_from_symbol(h: &SymbolHit, why: BTreeSet<String>) -> SpanCand {
         fts_norm: 0.0,
         neighbor_high: false,
         neighbor_low: false,
+        alias_hits: 0,
         score: 0.0,
         prequoted: None,
     }
@@ -985,6 +1237,7 @@ fn fuse_into(dst: &mut SpanCand, src: SpanCand) {
     dst.fts_norm = dst.fts_norm.max(src.fts_norm);
     dst.neighbor_high |= src.neighbor_high;
     dst.neighbor_low |= src.neighbor_low;
+    dst.alias_hits = dst.alias_hits.max(src.alias_hits);
     if dst.prequoted.is_none() {
         dst.prequoted = src.prequoted;
     }
@@ -1000,6 +1253,10 @@ fn rescore(span: &mut SpanCand, path_hints: &[String], top_files: &HashSet<Strin
     }
     if span.why.contains("prefix_symbol") {
         score += 3.0;
+    }
+    if span.why.contains("alias") {
+        // Below every real match (prefix 3, fts up to 2): alias hits only break ties.
+        score += (0.5 * f64::from(span.alias_hits.max(1))).min(1.5);
     }
     if span.why.contains("path_basename") {
         score += 3.0;
@@ -1458,6 +1715,7 @@ fn rescore_path_basename_beats_fts_only() {
         fts_norm: 0.5,
         neighbor_high: false,
         neighbor_low: false,
+        alias_hits: 0,
         score: 0.0,
         prequoted: None,
     };
@@ -1475,6 +1733,7 @@ fn rescore_path_basename_beats_fts_only() {
         fts_norm: 1.0,
         neighbor_high: false,
         neighbor_low: false,
+        alias_hits: 0,
         score: 0.0,
         prequoted: None,
     };
@@ -1504,6 +1763,7 @@ fn span_matches_query_uses_stem_or_symbol() {
         fts_norm: 1.0,
         neighbor_high: false,
         neighbor_low: false,
+        alias_hits: 0,
         score: 0.0,
         prequoted: None,
     };
