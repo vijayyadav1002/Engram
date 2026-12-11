@@ -98,6 +98,32 @@ fn stale_hash_omits_span() {
 }
 
 #[test]
+fn stale_index_warns_and_fresh_index_does_not() {
+    let root = repo();
+    index_repo(&root, true).unwrap();
+    let fresh = get_context(&root, "createSession", 3000).unwrap();
+    assert!(!fresh.stats.stale_index);
+    assert_eq!(engram::render::stale_warning(&fresh), None);
+    assert!(!engram::render::render_digest(&fresh).contains("warning:"));
+
+    // Every indexed span that matches the query changes without a reindex.
+    for f in ["src/auth/session.ts", "src/auth/LoginBanner.tsx"] {
+        fs::write(
+            root.join(f),
+            "export function createSession() { return 99 }\n",
+        )
+        .unwrap();
+    }
+    let stale = get_context(&root, "createSession", 3000).unwrap();
+    assert!(stale.stats.stale_index);
+    assert_eq!(
+        engram::render::stale_warning(&stale),
+        Some(engram::render::STALE_INDEX_WARNING)
+    );
+    assert!(engram::render::render_digest(&stale).contains("run `engram index`"));
+}
+
+#[test]
 fn empty_query_has_no_invented_text() {
     let root = repo();
     index_repo(&root, true).unwrap();
