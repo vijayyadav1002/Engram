@@ -6,7 +6,7 @@ use engram::doctor::{run_doctor, run_status};
 use engram::error::Error;
 use engram::index::{index_repo_with, IndexOpts, IndexStats};
 use engram::init::{run_init, write_harness, write_skill};
-use engram::render::render_digest;
+use engram::render::{render_digest, stale_warning};
 use engram::root::{env_root, find_repo_root};
 use std::path::PathBuf;
 use std::process;
@@ -142,6 +142,9 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&pkg).expect("json"));
+                if let Some(w) = stale_warning(&pkg) {
+                    eprintln!("{w}");
+                }
             } else {
                 print!("{}", render_digest(&pkg));
             }
