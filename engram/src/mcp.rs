@@ -3,6 +3,7 @@ use crate::compile::{
 };
 use crate::error::Error;
 use crate::hash::blake3_file;
+use crate::render::stale_warning;
 use crate::root::{env_root, find_repo_root};
 use crate::store::Store;
 use serde_json::{json, Value};
@@ -170,7 +171,7 @@ fn call_get_context(root: &Path, id: Value, args: &Value) -> String {
         },
     ) {
         Ok(pkg) => match serde_json::to_string(&pkg) {
-            Ok(text) => tool_text(id, text, false),
+            Ok(text) => tool_text_with_note(id, text, stale_warning(&pkg)),
             Err(e) => jsonrpc_error(id, -32603, &e.to_string()),
         },
         Err(e) => map_tool_err(id, e),
@@ -272,6 +273,15 @@ fn map_tool_err(id: Value, err: Error) -> String {
         Error::IndexBusy => tool_text(id, "index_busy".into(), true),
         other => tool_text(id, other.to_string(), true),
     }
+}
+
+/// Package JSON stays alone in `content[0]`; an optional warning rides as `content[1]`.
+fn tool_text_with_note(id: Value, text: String, note: Option<&str>) -> String {
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if let Some(note) = note {
+        content.push(json!({ "type": "text", "text": note }));
+    }
+    jsonrpc_ok(id, json!({ "content": content }))
 }
 
 fn tool_text(id: Value, text: String, is_error: bool) -> String {

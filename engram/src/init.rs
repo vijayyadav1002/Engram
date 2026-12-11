@@ -43,7 +43,7 @@ const COPILOT_REINDEX_HOOK: &str = r#"{
     "postToolUse": [
       {
         "type": "command",
-        "matcher": "create|edit",
+        "matcher": "create|edit|bash|powershell",
         "bash": "engram index >/dev/null 2>&1; exit 0",
         "powershell": "engram index | Out-Null; exit 0",
         "cwd": ".",
@@ -526,6 +526,28 @@ mod tests {
     }
 
     #[test]
+    fn copilot_matcher_covers_shell_tools_but_not_reads() {
+        let v: serde_json::Value = serde_json::from_str(super::COPILOT_REINDEX_HOOK).unwrap();
+        let matcher = v["hooks"]["postToolUse"][0]["matcher"].as_str().unwrap();
+        let tools: Vec<&str> = matcher.split('|').collect();
+        for t in ["create", "edit", "bash", "powershell"] {
+            assert!(tools.contains(&t), "matcher must fire on {t}: {matcher}");
+        }
+        for t in ["view", "grep", "glob"] {
+            assert!(
+                !tools.contains(&t),
+                "matcher must not fire on {t}: {matcher}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_copilot_hook_matches_init_template() {
+        let repo_hook = include_str!("../../.github/hooks/engram-index.json");
+        assert_eq!(repo_hook, super::COPILOT_REINDEX_HOOK);
+    }
+
+    #[test]
     fn harness_copilot_does_not_write_grok_hook() {
         let root = tempfile_dir();
         crate::init::run_init(&root).unwrap();
@@ -542,7 +564,10 @@ mod tests {
         assert_eq!(v["version"].as_u64().unwrap(), 1);
         let hook = &v["hooks"]["postToolUse"][0];
         assert_eq!(hook["type"].as_str().unwrap(), "command");
-        assert_eq!(hook["matcher"].as_str().unwrap(), "create|edit");
+        assert_eq!(
+            hook["matcher"].as_str().unwrap(),
+            "create|edit|bash|powershell"
+        );
         let bash = hook["bash"].as_str().unwrap();
         assert!(
             bash.contains("engram index"),

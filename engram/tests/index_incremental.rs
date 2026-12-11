@@ -111,6 +111,34 @@ fn deleted_path_dropped() {
 }
 
 #[test]
+fn shell_write_and_rename_reindex() {
+    // What a Copilot bash/powershell tool call does before the hook runs `engram index`.
+    let root = setup();
+    index_repo(&root, false).unwrap();
+
+    fs::write(
+        root.join("src/auth/shell_made.ts"),
+        "export function shellMade() { return 2 }\n",
+    )
+    .unwrap();
+    index_repo(&root, false).unwrap();
+    let db = Store::open_read(&root.join(".engram/index.sqlite")).unwrap();
+    assert_eq!(db.lookup_symbols_exact("shellMade", 10).unwrap().len(), 1);
+    drop(db);
+
+    fs::rename(
+        root.join("src/auth/shell_made.ts"),
+        root.join("src/auth/renamed.ts"),
+    )
+    .unwrap();
+    index_repo(&root, false).unwrap();
+    let db = Store::open_read(&root.join(".engram/index.sqlite")).unwrap();
+    assert!(db.get_file("src/auth/shell_made.ts").unwrap().is_none());
+    assert!(db.get_file("src/auth/renamed.ts").unwrap().is_some());
+    assert_eq!(db.lookup_symbols_exact("shellMade", 10).unwrap().len(), 1);
+}
+
+#[test]
 fn large_file_skipped() {
     let root = setup();
     let big = vec![b'x'; 1_048_577];

@@ -89,6 +89,70 @@ fn get_context_tool_returns_package_under_16kb() {
     assert!(resp.contains("createSession") || resp.contains("items"));
 }
 
+fn get_context_content(root: &PathBuf) -> Vec<String> {
+    let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_context","arguments":{"query":"createSession"}}}"#;
+    let resp = engram::mcp::handle_line(root, req).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    v["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn get_context_has_no_warning_when_index_is_fresh() {
+    let root = mini_indexed_repo();
+    let content = get_context_content(&root);
+    assert_eq!(content.len(), 1);
+    let pkg: serde_json::Value = serde_json::from_str(&content[0]).unwrap();
+    assert_eq!(pkg["stats"]["stale_index"], false);
+}
+
+#[test]
+fn get_context_warns_when_most_quotes_are_stale() {
+    let root = mini_indexed_repo();
+    std::fs::write(
+        root.join("src/auth/session.ts"),
+        "export function createSession() { return 99 }\n",
+    )
+    .unwrap();
+    let content = get_context_content(&root);
+    assert_eq!(content.len(), 2);
+    let pkg: serde_json::Value = serde_json::from_str(&content[0]).unwrap();
+    assert_eq!(pkg["stats"]["stale_index"], true);
+    assert_eq!(content[1], engram::render::STALE_INDEX_WARNING);
+    assert!(!content[1].contains('\n'));
+}
+
+#[test]
+fn cli_get_context_warns_only_when_stale() {
+    let root = mini_indexed_repo();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_engram"))
+            .arg("get-context")
+            .args(args)
+            .current_dir(&root)
+            .env_remove("ENGRAM_ROOT")
+            .output()
+            .unwrap()
+    };
+    let fresh = run(&["createSession"]);
+    assert!(!String::from_utf8_lossy(&fresh.stdout).contains("warning:"));
+
+    std::fs::write(
+        root.join("src/auth/session.ts"),
+        "export function createSession() { return 99 }\n",
+    )
+    .unwrap();
+    let digest = run(&["createSession"]);
+    assert!(String::from_utf8_lossy(&digest.stdout).contains("warning: index is stale"));
+    let json = run(&["createSession", "--json"]);
+    serde_json::from_slice::<serde_json::Value>(&json.stdout).expect("stdout stays pure JSON");
+    assert!(String::from_utf8_lossy(&json.stderr).contains("warning: index is stale"));
+}
+
 #[test]
 fn missing_index_is_not_initialized() {
     let root = tempfile_dir();

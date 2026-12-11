@@ -58,7 +58,7 @@ The goal is a small, accurate answer. Engram is the first lookup, not a stop:
 - After code changes, the index can be stale (`stale_index`). Do not invent
   replacements for omitted spans. Grok may already have reindexed editor writes
   via `.grok/hooks/engram-index.json`, Copilot via `.github/hooks/engram-index.json`,
-  Claude via `.claude/settings.json`; shell edits still need `engram index`.
+  Claude via `.claude/settings.json`; Copilot also reindexes after shell calls, but Grok and Claude shell edits still need `engram index`.
 
 Each Git worktree should have its own initialized Engram index. Verify that
 MCP `index_status` or CLI `engram status` reports the active worktree root and

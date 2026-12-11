@@ -4,7 +4,7 @@
     "postToolUse": [
       {
         "type": "command",
-        "matcher": "create|edit",
+        "matcher": "create|edit|bash|powershell",
         "bash": "engram index >/dev/null 2>&1; exit 0",
         "powershell": "engram index | Out-Null; exit 0",
         "cwd": ".",

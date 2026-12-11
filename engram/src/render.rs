@@ -1,5 +1,13 @@
 use crate::types::ContextPackage;
 
+/// One-line nudge shown when most matching spans were omitted as stale.
+pub const STALE_INDEX_WARNING: &str = "warning: index is stale (most matching spans changed since indexing); run `engram index` before building on this context.";
+
+/// `Some(STALE_INDEX_WARNING)` when `stats.stale_index` is set, else `None`.
+pub fn stale_warning(pkg: &ContextPackage) -> Option<&'static str> {
+    pkg.stats.stale_index.then_some(STALE_INDEX_WARNING)
+}
+
 /// Extractive text digest of a context package (path, line range, fenced source).
 pub fn render_digest(pkg: &ContextPackage) -> String {
     let mut out = String::new();
@@ -10,6 +18,10 @@ pub fn render_digest(pkg: &ContextPackage) -> String {
         "budget {} used {}\n",
         pkg.budget_tokens, pkg.used_tokens
     ));
+    if let Some(w) = stale_warning(pkg) {
+        out.push_str(w);
+        out.push('\n');
+    }
 
     for item in &pkg.items {
         out.push('\n');
@@ -79,5 +91,23 @@ mod tests {
         assert!(t.contains("a.ts"));
         assert!(t.contains("```"));
         assert!(t.contains("fn foo"));
+    }
+
+    #[test]
+    fn digest_warns_only_when_index_is_stale() {
+        let mut pkg = sample_package();
+        let fresh = crate::render::render_digest(&pkg);
+        assert!(!fresh.contains("warning:"));
+        assert_eq!(crate::render::stale_warning(&pkg), None);
+
+        pkg.stats.stale_omitted = 3;
+        pkg.stats.stale_index = true;
+        let stale = crate::render::render_digest(&pkg);
+        let warnings: Vec<&str> = stale
+            .lines()
+            .filter(|l| l.starts_with("warning:"))
+            .collect();
+        assert_eq!(warnings, vec![crate::render::STALE_INDEX_WARNING]);
+        assert!(warnings[0].contains("engram index"));
     }
 }

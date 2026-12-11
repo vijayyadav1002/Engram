@@ -93,7 +93,7 @@ commits: …
 git: ok|absent|not_installed|timeout|unparseable
 ```
 
-Re-run `engram index` after you change code. Unchanged files are skipped by content hash. `engram init --harness grok` installs a project PostToolUse hook (`.grok/hooks/engram-index.json`) after Grok editor writes (`write` / `search_replace`); Grok project hooks need `/hooks-trust`. `--harness copilot` installs `.github/hooks/engram-index.json` for Copilot CLI / cloud agent after `create` / `edit`. `--harness claude` merges a PostToolUse hook into `.claude/settings.json` after `Write` / `Edit` / `MultiEdit`. These hooks are fail-open and do not cover shell edits. To rebuild everything:
+Re-run `engram index` after you change code. Unchanged files are skipped by content hash. `engram init --harness grok` installs a project PostToolUse hook (`.grok/hooks/engram-index.json`) after Grok editor writes (`write` / `search_replace`); Grok project hooks need `/hooks-trust`. `--harness copilot` installs `.github/hooks/engram-index.json` for Copilot CLI / cloud agent after `create` / `edit` and shell tool calls (`bash` / `powershell`, so shell writes and renames reindex too). `--harness claude` merges a PostToolUse hook into `.claude/settings.json` after `Write` / `Edit` / `MultiEdit`. These hooks are fail-open. Grok and Claude hooks do not cover shell edits; the Copilot hook does. When most matching spans are stale (`stats.stale_index`), Engram adds a one-line warning telling the agent to run `engram index`. The warning is not a field in the package JSON: MCP `get_context` returns it as a second text item (`content[1]`, after the package JSON in `content[0]`), and CLI `engram get-context` prints it with the digest, or to stderr when `--json` is used so stdout stays parseable JSON. To rebuild everything:
 
 ```bash
 engram index --force
@@ -194,7 +194,7 @@ args = ["mcp"]
 
 The same `--harness grok` write also adds `.grok/hooks/engram-index.json` if that file is missing (it will not overwrite an existing hook). After a Grok `write` or `search_replace`, the hook runs `engram index` in the workspace root (60s timeout, stdout discarded, always exit 0). Trust the folder with `/hooks-trust` or `--trust` or the hook is skipped.
 
-`--harness copilot` (and `all`) writes `.github/hooks/engram-index.json` the same way: Copilot `postToolUse` on `create` / `edit`, `engram index` with stdout discarded and exit 0, 60s timeout. Copilot CLI and Copilot cloud agent load that directory.
+`--harness copilot` (and `all`) writes `.github/hooks/engram-index.json` the same way: Copilot `postToolUse` on `create` / `edit` / `bash` / `powershell`, `engram index` with stdout discarded and exit 0, 60s timeout. Copilot CLI and Copilot cloud agent load that directory.
 
 `--harness claude` (and `all`) merges a `PostToolUse` group into `.claude/settings.json` (creates the file if missing, preserves other keys, does not duplicate or overwrite unparseable JSON). Matcher is `Write|Edit|MultiEdit`. MCP stays read-only.
 
