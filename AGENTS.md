@@ -79,5 +79,4 @@ takes precedence over a stale index or palace content.
 If MCP tools are missing but `mempalace` is on PATH, search with
 `mempalace search --wing <palace_wing> --results 5 "…"`. Same cosine floor
 (0.6) and verbatim rule. If the CLI is also missing or fails, answer from
-Engram + the working tree. Do not pretend to recall prior sessions. Copilot
-loads the CLI skills under `.github/skills/` (`engram init --skill`).
+Engram + the working tree. Do not pretend to recall prior sessions. Copilot loads the skills under `.github/skills/` (`engram init --skill`): `engram` applies with or without MCP, and `mempalace-cli` handles CLI recall when MemPalace MCP is not connected.
