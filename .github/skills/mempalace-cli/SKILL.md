@@ -1,15 +1,15 @@
 ---
 name: mempalace-cli
-description: Use when Copilot MCP is unavailable or blocked and the question is what was decided, what happened last session, who someone is, or anything that may already be filed in MemPalace.
+description: Recall past decisions, previous sessions, people, or notes filed in MemPalace. Use automatically when those questions come up, whether or not MCP servers are configured (uses MemPalace MCP when connected, or the mempalace CLI otherwise).
 ---
 
-# MemPalace CLI recall
+# MemPalace recall
 
-MCP is not available. Search with the `mempalace` CLI before answering from model memory.
+Works whether or not MCP servers are configured. Prefer MemPalace MCP (`mempalace_search`) when connected; otherwise search with the `mempalace` CLI before answering from model memory.
 
 ## When
 
-Past work, decisions, people, last session, "remember when". Not greenfield edits (rename, typo, new file with no history). Not "where is this implemented?" — that is Engram CLI.
+Past work, decisions, people, last session, "remember when". Not greenfield edits (rename, typo, new file with no history). Not "where is this implemented?" — that is Engram.
 
 ## Search
 

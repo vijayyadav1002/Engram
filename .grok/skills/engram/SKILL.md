@@ -1,6 +1,6 @@
 ---
 name: engram
-description: Call Engram first for repo questions (MCP get_context, else CLI). Follow AGENTS.md for routing.
+description: Local repository context, code navigation, and symbol lookup via Engram. Use on task start whenever a request asks to find where something is defined or implemented, search symbols, search code, explore repository architecture or why a choice exists, check index status, index the codebase, reindex after edits, or handle an Engram staleness warning. Applies whether or not MCP servers are configured (uses Engram MCP tools when present, or the engram CLI otherwise).
 ---
 
 # Engram + MemPalace

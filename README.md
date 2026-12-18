@@ -164,11 +164,19 @@ engram init --harness cursor --skill
 engram init --harness all --skill --write-agents
 ```
 
-`--skill` writes a short “call `get_context` first” skill (Grok/Claude MCP pointer, plus Copilot CLI skills under `.github/skills/` for `engram get-context` and `mempalace search` when MCP is blocked). `--write-agents` creates `AGENTS.md` if it is missing; if `AGENTS.md` already exists, the blurb is appended even without that flag.
+`--skill` writes the Engram agent skills under `.github/skills/engram/SKILL.md` (Copilot), `.grok/skills/engram/SKILL.md` (Grok), and optionally `.claude/skills/engram/SKILL.md` (Claude), plus `.github/skills/mempalace-cli/SKILL.md` for MemPalace CLI recall. `--write-agents` creates `AGENTS.md` if it is missing; if `AGENTS.md` already exists, the blurb is appended even without that flag.
 
 `init` is safe to re-run. It will not wipe an existing index.
 
 Restart the agent after wiring MCP so it picks up the server.
+
+#### Skill invocation model
+
+GitHub Copilot discovers project skills from `.github/skills/<name>/SKILL.md` (as well as `.claude/skills/` and `.agents/skills/`) and decides whether to auto-load a skill on task start by matching the user's request against its YAML frontmatter `description` (max 1024 characters).
+
+- **Always-on with or without MCP:** Both Copilot skills, `.github/skills/engram/SKILL.md` and `.github/skills/mempalace-cli/SKILL.md`, are **not** gated on MCP absence and work the same whether or not MCP servers are configured. The MCP tools and the skills coexist: when Engram MCP tools (`get_context`, `search_symbols`, `search_code`, `index_status`) are connected, the skill directs the agent to use them; otherwise it falls back to the `engram` CLI. The MemPalace skill likewise prefers `mempalace_search` when connected and falls back to the `mempalace` CLI otherwise. Indexing and reindexing (`engram index`, including after a staleness warning) always use the CLI because the MCP server is read-only.
+- **Concrete triggers:** Keep the `description` specific to real Engram operations (code navigation, finding where symbols are defined, searching symbols/code, checking index status, indexing/reindexing, staleness warnings) so Copilot selects it automatically instead of skipping it. Do not gate a skill `description` on MCP absence: that stops Copilot from auto-invoking the skill whenever MCP servers are present.
+- **Consuming skills and repo instructions:** Other skills or repo instruction files (`.github/copilot-instructions.md`, `AGENTS.md`, `CLAUDE.md`) should explicitly hand off code navigation and symbol lookup to Engram rather than grepping or reading files inline.
 
 **Manual MCP snippet** (if you prefer to edit config yourself):
 
