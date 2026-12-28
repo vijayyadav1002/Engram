@@ -284,6 +284,7 @@ pub fn get_context_with(
     for s in &mut scored {
         rescore(s, &plan.path_hints, &top_files);
     }
+    classify_noise(&mut scored, root, query);
     scored.sort_by(|a, b| cmp_score_desc(a, b));
 
     let files_considered = scored
@@ -331,6 +332,7 @@ pub fn get_context_with(
             }
             rescore(s, &plan.path_hints, &top_files);
         }
+        classify_noise(&mut extra, root, query);
         first_pass.extend(extra);
         first_pass.sort_by(|a, b| cmp_score_desc(a, b));
         let mut per_path: HashMap<String, usize> = HashMap::new();
@@ -362,6 +364,7 @@ pub fn get_context_with(
         &mut stale_omitted,
         &mut fresh_cache,
     )?;
+    let overflow = cap_per_file(overflow, &first_pass);
     if !stopped && used_tokens < budget_tokens {
         fill_items(
             &overflow,
@@ -431,6 +434,8 @@ struct SpanCand {
     alias_hits: u32,
     score: f64,
     prequoted: Option<String>,
+    /// 0 = source, 1 = test or fixture, 2 = generated. Lower sorts first.
+    noise: u8,
 }
 
 fn extract_quoted(query: &str) -> (Vec<String>, String) {
@@ -576,6 +581,7 @@ fn fts_spans_for_hit(
             alias_hits: 0,
             score: 0.0,
             prequoted: None,
+            noise: 0,
         });
     }
     Ok(out)
@@ -1195,6 +1201,7 @@ fn collect_commits(
             alias_hits: 0,
             score: 0.0,
             prequoted: Some(prequoted),
+            noise: 0,
         });
     }
     Ok((spans, ids, commits_considered))
@@ -1233,6 +1240,7 @@ fn span_from_symbol(h: &SymbolHit, why: BTreeSet<String>) -> SpanCand {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
+        noise: 0,
     }
 }
 
@@ -1402,9 +1410,178 @@ fn rank_tier(s: &SpanCand) -> u8 {
     }
 }
 
+/// Maximum spans one file contributes to a package.
+const MAX_ITEMS_PER_FILE: usize = 3;
+const NOISE_SOURCE: u8 = 0;
+const NOISE_TEST: u8 = 1;
+const NOISE_GENERATED: u8 = 2;
+const GENERATED_HEADER_LINES: usize = 5;
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Name patterns: *.gen.*, *.generated.*, *_pb2.py, *_pb2_grpc.py.
+fn generated_by_name(path: &str) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() >= 3
+        && parts[1..parts.len() - 1]
+            .iter()
+            .any(|p| *p == "gen" || *p == "generated")
+    {
+        return true;
+    }
+    name.ends_with("_pb2.py") || name.ends_with("_pb2_grpc.py")
+}
+
+fn generated_by_header(root: &Path, path: &str) -> bool {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(root.join(path)) else {
+        return false;
+    };
+    std::io::BufReader::new(file)
+        .lines()
+        .take(GENERATED_HEADER_LINES)
+        .map_while(Result::ok)
+        .any(|line| {
+            let l = line.to_ascii_lowercase();
+            l.contains("auto-generated") || l.contains("@generated")
+        })
+}
+
+fn is_test_or_fixture(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut comps: Vec<&str> = lower.split('/').collect();
+    let name = comps.pop().unwrap_or("");
+    if comps.iter().any(|c| {
+        matches!(
+            *c,
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "fixture"
+                | "fixtures"
+                | "__fixtures__"
+                | "testdata"
+                | "e2e"
+        )
+    }) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let dotted: Vec<&str> = name.split('.').collect();
+    stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem == "conftest"
+        || (dotted.len() >= 3
+            && dotted[1..dotted.len() - 1]
+                .iter()
+                .any(|p| *p == "spec" || *p == "test"))
+}
+
+fn query_mentions_tests(query: &str) -> bool {
+    query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "test" | "tests" | "testing" | "spec" | "specs" | "fixture" | "fixtures"
+            )
+        })
+}
+
+/// True when the query names this file (path or file stem) or one of its symbols.
+fn query_names_file_or_symbol(span: &SpanCand, query: &str, plan: &QueryPlan) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let path = span.path.to_ascii_lowercase();
+    if lower.contains(&path) {
+        return true;
+    }
+    let stem = file_stem(&span.path).to_ascii_lowercase();
+    let words: Vec<String> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    if stem.len() >= 3
+        && words
+            .iter()
+            .any(|w| *w == stem || *w == file_name(&path) || file_stem(w) == stem)
+    {
+        return true;
+    }
+    if plan
+        .path_hints
+        .iter()
+        .any(|h| path.contains(&h.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    if let Some(sym) = &span.symbol {
+        let sym = sym.to_ascii_lowercase();
+        if sym.len() >= 3 && words.iter().any(|w| *w == sym) {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_noise(spans: &mut [SpanCand], root: &Path, query: &str) {
+    let plan = plan_query(query);
+    let mentions_tests = query_mentions_tests(query);
+    let mut generated_cache: HashMap<String, bool> = HashMap::new();
+    for s in spans.iter_mut() {
+        if s.path.starts_with("git://") {
+            s.noise = NOISE_SOURCE;
+            continue;
+        }
+        let generated = *generated_cache
+            .entry(s.path.clone())
+            .or_insert_with(|| generated_by_name(&s.path) || generated_by_header(root, &s.path));
+        let named = query_names_file_or_symbol(s, query, &plan);
+        s.noise = if generated {
+            // Generated files rank last unless the query names the file or symbol.
+            if named {
+                NOISE_SOURCE
+            } else {
+                NOISE_GENERATED
+            }
+        } else if is_test_or_fixture(&s.path) && !mentions_tests && !named {
+            NOISE_TEST
+        } else {
+            NOISE_SOURCE
+        };
+    }
+}
+
+/// Drop overflow spans for files that already contribute MAX_ITEMS_PER_FILE spans.
+fn cap_per_file(overflow: Vec<SpanCand>, kept: &[SpanCand]) -> Vec<SpanCand> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for s in kept {
+        *counts.entry(s.path.clone()).or_insert(0) += 1;
+    }
+    overflow
+        .into_iter()
+        .filter(|s| {
+            let n = counts.entry(s.path.clone()).or_insert(0);
+            if *n < MAX_ITEMS_PER_FILE {
+                *n += 1;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
 fn cmp_score_desc(a: &SpanCand, b: &SpanCand) -> std::cmp::Ordering {
-    rank_tier(a)
-        .cmp(&rank_tier(b))
+    a.noise
+        .cmp(&b.noise)
+        .then_with(|| rank_tier(a).cmp(&rank_tier(b)))
         .then_with(|| {
             b.score
                 .partial_cmp(&a.score)
@@ -1786,6 +1963,7 @@ fn rescore_path_basename_beats_fts_only() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
+        noise: 0,
     };
     let mut ui = SpanCand {
         path: "RemoveTagsDialog.tsx".into(),
@@ -1804,6 +1982,7 @@ fn rescore_path_basename_beats_fts_only() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
+        noise: 0,
     };
     let hints: Vec<String> = vec![];
     let top = HashSet::new();
@@ -1834,6 +2013,7 @@ fn span_matches_query_uses_stem_or_symbol() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
+        noise: 0,
     };
     let tokens = vec!["trash".into()];
     assert!(!span_matches_query(&span, &tokens));
