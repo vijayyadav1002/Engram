@@ -19,7 +19,7 @@ pub const CAP_SYMBOLS: usize = 50;
 pub const CAP_FTS: usize = 30;
 const ALIAS_CANDIDATES: usize = 500;
 pub const CAP_NEIGHBORS: usize = 40;
-pub const DEFAULT_BUDGET: u32 = 3000;
+pub const DEFAULT_BUDGET: u32 = 2000;
 pub const MAX_JSON_BYTES: usize = 16_384;
 
 const FTS_SPAN_LINES: u32 = 40;
@@ -99,6 +99,8 @@ pub fn search_code(root: &Path, query: &str, limit: usize) -> Result<Vec<FtsHit>
 pub struct GetContextOpts {
     pub include_palace: Option<bool>,
     pub palace_search: Option<Arc<dyn PalaceSearch>>,
+    /// Output the budget is counted against. Defaults to the CLI digest.
+    pub format: crate::render::OutputFormat,
 }
 
 pub fn get_context(root: &Path, query: &str, budget_tokens: u32) -> Result<ContextPackage, Error> {
@@ -357,7 +359,7 @@ pub fn get_context_with(
         &first_pass,
         root,
         &store,
-        budget_tokens,
+        u32::MAX,
         &mut items,
         &mut used_tokens,
         &mut dropped_for_budget,
@@ -370,7 +372,7 @@ pub fn get_context_with(
             &overflow,
             root,
             &store,
-            budget_tokens,
+            u32::MAX,
             &mut items,
             &mut used_tokens,
             &mut dropped_for_budget,
@@ -416,7 +418,47 @@ pub fn get_context_with(
         included,
     };
     attach_palace(&mut pkg, root, query, budget_tokens, &opts, &neighbor_edges);
+    fit_output_budget(&mut pkg, budget_tokens, opts.format, &neighbor_edges);
     Ok(pkg)
+}
+
+/// Estimated tokens of the output pkg produces in format.
+pub fn output_tokens(pkg: &ContextPackage, format: crate::render::OutputFormat) -> u32 {
+    crate::render::estimate_tokens(&crate::render::render_for_budget(pkg, format))
+}
+
+fn set_used_tokens(pkg: &mut ContextPackage, format: crate::render::OutputFormat) {
+    pkg.used_tokens = output_tokens(pkg, format);
+}
+
+/// Drop lowest-ranked items from the end until the rendered output fits the
+/// budget, then record the rendered size as used_tokens.
+fn fit_output_budget(
+    pkg: &mut ContextPackage,
+    budget_tokens: u32,
+    format: crate::render::OutputFormat,
+    neighbors: &[NeighborHit],
+) {
+    set_used_tokens(pkg, format);
+    while pkg.used_tokens > budget_tokens && !pkg.items.is_empty() {
+        let removed = pkg.items.pop().expect("non-empty");
+        if removed.why.iter().any(|w| w == "palace") {
+            if let Some(p) = pkg.stats.palace.as_mut() {
+                p.included = p.included.saturating_sub(1);
+                p.dropped_for_budget += 1;
+            }
+        }
+        pkg.stats.dropped_for_budget += 1;
+        pkg.edges = package_edges(&pkg.items, neighbors);
+        pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
+        set_used_tokens(pkg, format);
+    }
+    let included = pkg
+        .items
+        .iter()
+        .filter(|i| i.kind.as_deref() == Some("commit"))
+        .count() as u32;
+    pkg.stats.git.included = included;
 }
 
 #[derive(Debug, Clone)]
@@ -1720,7 +1762,7 @@ fn attach_palace(
     if !resolve_opt_in(opts.include_palace, env.as_deref(), cfg.as_deref()) {
         return;
     }
-    let remaining = budget_tokens.saturating_sub(pkg.used_tokens);
+    let remaining = budget_tokens.saturating_sub(output_tokens(pkg, opts.format));
     if remaining < PALACE_MIN_REMAINING {
         pkg.stats.palace = Some(palace_stats("ok"));
         return;
@@ -1774,7 +1816,6 @@ fn attach_palace(
             let mut dropped_for_budget = 0u32;
             for d in passed {
                 let text = truncate_drawer_text(&d.text);
-                let cost = token_cost(&text);
                 let item = ContextItem {
                     path: format!("palace://{}/{}", d.wing, d.room),
                     start_line: 1,
@@ -1784,11 +1825,12 @@ fn attach_palace(
                     text,
                     why: vec!["palace".into()],
                 };
-                if pkg.used_tokens + cost > budget_tokens {
+                pkg.items.push(item);
+                if output_tokens(pkg, opts.format) > budget_tokens {
+                    pkg.items.pop();
                     dropped_for_budget += 1;
                     break;
                 }
-                pkg.items.push(item);
                 let over_json = serde_json::to_vec(pkg)
                     .map(|bytes| bytes.len() > MAX_JSON_BYTES)
                     .unwrap_or(true);
@@ -1797,7 +1839,6 @@ fn attach_palace(
                     dropped_for_budget += 1;
                     break;
                 }
-                pkg.used_tokens += cost;
                 included += 1;
             }
             pkg.stats.palace = Some(PalaceStats {

@@ -94,6 +94,7 @@ fn missing_searcher_sets_not_installed() {
         GetContextOpts {
             include_palace: Some(true),
             palace_search: Some(fake),
+            format: Default::default(),
         },
     )
     .unwrap();
@@ -124,9 +125,10 @@ fn fake_three_drawers_budget_keeps_two() {
         error: None,
     });
     let code = get_context(&root, "createSession", 3000).unwrap();
-    let cost = est_token_cost(&drawer_text);
+    // Rendered digest cost of one drawer: its text plus the header line and fences.
+    let cost = (drawer_text.chars().count() as u32 + 40).div_ceil(4);
     // Remaining must be >= 200 to search; third drawer must not fit.
-    let extra = (cost * 2).max(200) + 1;
+    let extra = (cost * 2 + 10).max(200);
     let budget = code.used_tokens + extra;
     let pkg = get_context_with(
         &root,
@@ -135,6 +137,7 @@ fn fake_three_drawers_budget_keeps_two() {
         GetContextOpts {
             include_palace: Some(true),
             palace_search: Some(fake),
+            format: Default::default(),
         },
     )
     .unwrap();
@@ -172,6 +175,7 @@ fn timeout_keeps_code_items() {
         GetContextOpts {
             include_palace: Some(true),
             palace_search: Some(fake),
+            format: Default::default(),
         },
     )
     .unwrap();
@@ -197,6 +201,7 @@ fn remaining_below_min_skips_searcher() {
         GetContextOpts {
             include_palace: Some(true),
             palace_search: Some(fake),
+            format: Default::default(),
         },
     )
     .unwrap();
@@ -236,6 +241,7 @@ fn missing_wing_is_unscoped_disabled_and_does_not_search() {
         GetContextOpts {
             include_palace: Some(true),
             palace_search: Some(fake),
+            format: Default::default(),
         },
     )
     .unwrap();
@@ -272,6 +278,7 @@ fn low_cosine_is_below_threshold() {
         GetContextOpts {
             include_palace: Some(true),
             palace_search: Some(fake),
+            format: Default::default(),
         },
     )
     .unwrap();
@@ -307,6 +314,7 @@ fn missing_cosine_is_below_threshold() {
         GetContextOpts {
             include_palace: Some(true),
             palace_search: Some(fake),
+            format: Default::default(),
         },
     )
     .unwrap();
@@ -339,6 +347,7 @@ fn high_cosine_attaches_palace_path() {
         GetContextOpts {
             include_palace: Some(true),
             palace_search: Some(fake),
+            format: Default::default(),
         },
     )
     .unwrap();

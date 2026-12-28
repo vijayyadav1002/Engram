@@ -52,6 +52,81 @@ pub fn render_digest(pkg: &ContextPackage) -> String {
     out
 }
 
+/// Compact rendering: one header line per item (path:start-end symbol)
+/// followed by its source. No metadata, why-tags, stats or fences.
+pub fn render_compact(pkg: &ContextPackage) -> String {
+    let mut out = String::new();
+    out.push_str("# ");
+    out.push_str(&pkg.query);
+    out.push('\n');
+    if let Some(w) = stale_warning(pkg) {
+        out.push_str(w);
+        out.push('\n');
+    }
+    for item in &pkg.items {
+        out.push('\n');
+        out.push_str(&item.path);
+        out.push(':');
+        out.push_str(&item.start_line.to_string());
+        out.push('-');
+        out.push_str(&item.end_line.to_string());
+        if let Some(sym) = &item.symbol {
+            out.push(' ');
+            out.push_str(sym);
+        }
+        out.push('\n');
+        out.push_str(&item.text);
+        if !item.text.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Output format whose serialized size the budget is counted against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    /// CLI digest (default CLI output).
+    #[default]
+    Digest,
+    /// CLI --json (pretty-printed package).
+    JsonPretty,
+    /// MCP compact text (default MCP get_context output).
+    Compact,
+    /// MCP full package JSON (compact serialization).
+    Json,
+}
+
+/// Estimated tokens of text: characters / 4, rounded up.
+pub fn estimate_tokens(text: &str) -> u32 {
+    text.chars().count().div_ceil(4) as u32
+}
+
+/// The text a caller receives for pkg in format, including the stale-index
+/// warning where that format carries it.
+pub fn render_for_budget(pkg: &ContextPackage, format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Digest => render_digest(pkg),
+        OutputFormat::Compact => render_compact(pkg),
+        OutputFormat::JsonPretty => {
+            let mut s = serde_json::to_string_pretty(pkg).unwrap_or_default();
+            if let Some(w) = stale_warning(pkg) {
+                s.push('\n');
+                s.push_str(w);
+            }
+            s
+        }
+        OutputFormat::Json => {
+            let mut s = serde_json::to_string(pkg).unwrap_or_default();
+            if let Some(w) = stale_warning(pkg) {
+                s.push('\n');
+                s.push_str(w);
+            }
+            s
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::types::{ContextItem, ContextPackage, ContextStats, GitStats};

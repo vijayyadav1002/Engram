@@ -90,7 +90,7 @@ fn get_context_tool_returns_package_under_16kb() {
 }
 
 fn get_context_content(root: &PathBuf) -> Vec<String> {
-    let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_context","arguments":{"query":"createSession"}}}"#;
+    let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_context","arguments":{"query":"createSession","format":"json"}}}"#;
     let resp = engram::mcp::handle_line(root, req).unwrap();
     let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
     v["result"]["content"]
@@ -220,4 +220,88 @@ fn mcp_stdio_stdout_is_jsonrpc_only() {
     let parse_err: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
     assert!(parse_err["id"].is_null());
     assert_eq!(parse_err["error"]["code"], -32700);
+}
+
+fn mcp_text(root: &PathBuf, args: &str) -> Vec<String> {
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"get_context","arguments":{args}}}}}"#
+    );
+    let resp = engram::mcp::handle_line(root, &req).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+    v["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn mcp_get_context_defaults_to_compact_and_json_is_explicit() {
+    let root = mini_indexed_repo();
+    let compact = mcp_text(&root, r#"{"query":"createSession"}"#);
+    assert_eq!(compact.len(), 1);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&compact[0]).is_err(),
+        "default MCP output should be compact text, got {}",
+        compact[0]
+    );
+    assert!(compact[0].contains("src/auth/session.ts:"), "{}", compact[0]);
+    assert!(compact[0].contains("createSession"), "{}", compact[0]);
+    assert!(!compact[0].contains("\"why\""), "{}", compact[0]);
+
+    let full = mcp_text(&root, r#"{"query":"createSession","format":"json"}"#);
+    let pkg: serde_json::Value = serde_json::from_str(&full[0]).expect("format json returns package JSON");
+    assert!(pkg["items"].is_array());
+}
+
+#[test]
+fn mcp_compact_output_stays_within_budget_and_warns_when_stale() {
+    let root = mini_indexed_repo();
+    for budget in [40u32, 80, 200, 3000] {
+        let args = format!(r#"{{"query":"createSession","budget_tokens":{budget}}}"#);
+        let text = mcp_text(&root, &args).join("\n");
+        let est = text.chars().count().div_ceil(4) as u32;
+        assert!(est <= budget, "budget {budget}: compact output is {est} tokens");
+    }
+
+    std::fs::write(
+        root.join("src/auth/session.ts"),
+        "export function createSession() { return 99 }\n",
+    )
+    .unwrap();
+    let stale = mcp_text(&root, r#"{"query":"createSession"}"#);
+    assert_eq!(stale.len(), 2, "{stale:?}");
+    assert!(stale[0].contains(engram::render::STALE_INDEX_WARNING), "{}", stale[0]);
+    assert_eq!(stale[1], engram::render::STALE_INDEX_WARNING);
+}
+
+#[test]
+fn cli_json_shape_is_unchanged_and_output_fits_budget() {
+    let root = mini_indexed_repo();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_engram"))
+            .arg("get-context")
+            .args(args)
+            .current_dir(&root)
+            .env_remove("ENGRAM_ROOT")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let json = run(&["createSession", "--json"]);
+    assert!(json.starts_with("{\n"), "CLI --json stays pretty-printed: {json}");
+    let pkg: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut keys: Vec<&str> = pkg.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(keys, vec!["budget_tokens", "edges", "items", "query", "stats", "used_tokens"]);
+    for budget in [100u32, 300, 3000] {
+        let b = budget.to_string();
+        let json = run(&["createSession", "--json", "--budget", &b]);
+        let digest = run(&["createSession", "--budget", &b]);
+        assert!(json.chars().count().div_ceil(4) as u32 <= budget, "json over budget {budget}");
+        assert!(digest.chars().count().div_ceil(4) as u32 <= budget, "digest over budget {budget}");
+        let pkg: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(pkg["used_tokens"].as_u64().unwrap() <= budget as u64);
+    }
 }

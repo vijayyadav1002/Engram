@@ -3,7 +3,7 @@ use crate::compile::{
 };
 use crate::error::Error;
 use crate::hash::blake3_file;
-use crate::render::stale_warning;
+use crate::render::{render_compact, stale_warning, OutputFormat};
 use crate::root::{env_root, find_repo_root};
 use crate::store::Store;
 use serde_json::{json, Value};
@@ -88,7 +88,12 @@ fn tools_list() -> Value {
                     "properties": {
                         "query": { "type": "string" },
                         "budget_tokens": { "type": "number" },
-                        "include_palace": { "type": "boolean" }
+                        "include_palace": { "type": "boolean" },
+                        "format": {
+                            "type": "string",
+                            "enum": ["compact", "json"],
+                            "description": "Output format. Default compact (path:start-end, symbol, source). Use json for the full package JSON."
+                        }
                     },
                     "required": ["query"]
                 }
@@ -161,6 +166,13 @@ fn call_get_context(root: &Path, id: Value, args: &Value) -> String {
         Ok(v) => v,
         Err(()) => return jsonrpc_error(id, -32602, "Invalid params"),
     };
+    // Compact text is the default; "json" returns the full package JSON.
+    let format = match args.get("format") {
+        None | Some(Value::Null) => OutputFormat::Compact,
+        Some(Value::String(f)) if f == "compact" => OutputFormat::Compact,
+        Some(Value::String(f)) if f == "json" => OutputFormat::Json,
+        Some(_) => return jsonrpc_error(id, -32602, "Invalid params"),
+    };
     match get_context_with(
         root,
         query,
@@ -168,12 +180,19 @@ fn call_get_context(root: &Path, id: Value, args: &Value) -> String {
         GetContextOpts {
             include_palace,
             palace_search: None,
+            format,
         },
     ) {
-        Ok(pkg) => match serde_json::to_string(&pkg) {
-            Ok(text) => tool_text_with_note(id, text, stale_warning(&pkg)),
-            Err(e) => jsonrpc_error(id, -32603, &e.to_string()),
-        },
+        Ok(pkg) => {
+            let text = match format {
+                OutputFormat::Json => serde_json::to_string(&pkg).map_err(|e| e.to_string()),
+                _ => Ok(render_compact(&pkg)),
+            };
+            match text {
+                Ok(text) => tool_text_with_note(id, text, stale_warning(&pkg)),
+                Err(e) => jsonrpc_error(id, -32603, &e),
+            }
+        }
         Err(e) => map_tool_err(id, e),
     }
 }
@@ -472,7 +491,7 @@ mod tests {
     #[test]
     fn include_palace_false_omits_palace_stats() {
         let root = mini_indexed_repo();
-        let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_context","arguments":{"query":"createSession","include_palace":false}}}"#;
+        let req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_context","arguments":{"query":"createSession","include_palace":false,"format":"json"}}}"#;
         let resp = handle_line(&root, req).unwrap();
         let v: Value = serde_json::from_str(&resp).unwrap();
         let text = v["result"]["content"][0]["text"].as_str().unwrap();

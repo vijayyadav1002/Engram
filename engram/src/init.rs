@@ -817,7 +817,7 @@ mod tests {
             "Copilot Engram skill must call the CLI, got {engram}"
         );
         assert!(
-            engram.contains("--json --budget 3000"),
+            engram.contains("--json --budget 2000"),
             "Copilot Engram skill must pass budget flags, got {engram}"
         );
         assert!(

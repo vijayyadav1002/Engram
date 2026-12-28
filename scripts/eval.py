@@ -41,6 +41,19 @@ def run(binary, repo, args):
     return proc.stdout
 
 
+def mcp_compact(binary, repo, question, budget):
+    """Compact text returned by the MCP get_context tool (its default format)."""
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "get_context",
+                      "arguments": {"query": question, "budget_tokens": budget}}}
+    proc = subprocess.run([binary, "mcp"], cwd=repo, input=json.dumps(req) + "\n",
+                          capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.exit(f"engram mcp failed ({proc.returncode}): {proc.stderr}")
+    resp = json.loads(proc.stdout.strip().splitlines()[0])
+    return "\n".join(c["text"] for c in resp["result"]["content"])
+
+
 def evaluate(binary, repo, budget):
     rows = []
     for question, expected in QUESTIONS:
@@ -60,6 +73,7 @@ def evaluate(binary, repo, budget):
             "used_tokens": pkg.get("used_tokens"),
             "json_chars": len(js),
             "digest_chars": len(digest),
+            "compact_chars": len(mcp_compact(binary, repo, question, budget)),
         })
     return rows
 
@@ -68,14 +82,23 @@ def markdown(rows, budget, label):
     out = []
     if label:
         out.append(f"### {label} (budget {budget})\n")
-    out.append("| # | Question | Expected | Items | Expected in top 5 | First expected rank | JSON chars | Digest chars |")
-    out.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    compact = "compact_chars" in rows[0]
+    if compact:
+        out.append("| # | Question | Expected | Items | Expected in top 5 | First expected rank | JSON chars (est. tokens) | Digest chars (est. tokens) | MCP compact chars (est. tokens) |")
+        out.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    else:
+        out.append("| # | Question | Expected | Items | Expected in top 5 | First expected rank | JSON chars | Digest chars |")
+        out.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for i, r in enumerate(rows, 1):
         exp = " or ".join(f"§{e}§" for e in r["expected"])
+        def ct(n):
+            return f"{n} ({-(-n // 4)})"
+        sizes = (f"{ct(r['json_chars'])} | {ct(r['digest_chars'])} | {ct(r['compact_chars'])} |"
+                 if compact else f"{r['json_chars']} | {r['digest_chars']} |")
         out.append(
             f"| {i} | {r['question']} | {exp} | {r['items']} | "
             f"{'yes' if r['hit_top5'] else 'no'} | {r['rank'] or '-'} | "
-            f"{r['json_chars']} | {r['digest_chars']} |"
+            + sizes
         )
     hits = sum(r["hit_top5"] for r in rows)
     out.append("")

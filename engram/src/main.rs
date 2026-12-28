@@ -6,7 +6,7 @@ use engram::doctor::{run_doctor, run_status};
 use engram::error::Error;
 use engram::index::{index_repo_with, IndexOpts, IndexStats};
 use engram::init::{run_init, write_harness, write_skill};
-use engram::render::{render_digest, stale_warning};
+use engram::render::{render_digest, stale_warning, OutputFormat};
 use engram::root::{env_root, find_repo_root};
 use std::path::PathBuf;
 use std::process;
@@ -138,6 +138,11 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
                 GetContextOpts {
                     include_palace,
                     palace_search: None,
+                    format: if json {
+                        OutputFormat::JsonPretty
+                    } else {
+                        OutputFormat::Digest
+                    },
                 },
             )?;
             if json {
