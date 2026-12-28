@@ -33,7 +33,21 @@ pub struct QueryPlan {
 
 const STOPWORDS: &[&str] = &[
     "the", "a", "an", "is", "in", "for", "of", "where", "how", "what",
+    // Common English question and function words. Left in, these become
+    // required AND terms and plain-English questions match nothing.
+    "are", "was", "were", "be", "been", "being", "am", "do", "does", "did", "done",
+    "when", "which", "who", "whom", "whose", "why", "can", "could", "should",
+    "would", "will", "shall", "may", "might", "must", "have", "has", "had",
+    "and", "or", "but", "if", "then", "than", "so", "to", "from", "by", "with",
+    "at", "on", "as", "into", "about", "it", "its", "this", "that", "these",
+    "those", "there", "here", "not", "i", "we", "you", "they", "my", "our",
+    "your", "me", "us", "any", "some", "all", "get", "work", "works", "happen",
+    "happens",
 ];
+
+/// When the strict AND query returns fewer than this many files, OR results
+/// (ranked by bm25) are appended below the strict hits.
+const OR_FALLBACK_BELOW: usize = 3;
 
 /// Deterministic query plan: quoted strings and CamelCase/`snake_case` tokens
 /// become symbol terms; path-like tokens become hints; the rest is FTS.
@@ -122,7 +136,7 @@ pub fn get_context_with(
     let accepted_ids: HashSet<i64> = by_id.keys().copied().collect();
 
     let alias_only = alias_syms.iter().filter(|a| !a.prefix).count();
-    let fts_hits = collect_fts(&store, &plan)?;
+    let (fts_hits, or_paths) = collect_fts(&store, &plan)?;
     let (neighbor_cands, mut neighbor_edges) = collect_neighbors(&store, &symbol_hits, &mut by_id)?;
 
     let mut terms_for_heading = plan.symbol_terms.clone();
@@ -164,7 +178,13 @@ pub fn get_context_with(
 
     for (idx, hit) in fts_hits.iter().enumerate() {
         let fts_norm = 1.0 / (1.0 + idx as f64);
-        let file_spans = fts_spans_for_hit(&store, hit, fts_norm, &plan, &fts_terms, &alias_words)?;
+        let mut file_spans =
+            fts_spans_for_hit(&store, hit, fts_norm, &plan, &fts_terms, &alias_words)?;
+        if or_paths.contains(&hit.path) {
+            for s in &mut file_spans {
+                s.why.insert("fts_or".into());
+            }
+        }
         if file_spans.iter().any(|s| s.symbol.is_some()) {
             spans.extend(file_spans);
             continue;
@@ -800,15 +820,44 @@ fn collect_alias_symbols(
     Ok(out)
 }
 
-fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<Vec<FtsHit>, Error> {
+/// Quote one FTS term as a phrase so punctuation cannot break the query syntax.
+fn fts_phrase(term: &str) -> String {
+    format!("\"{term}\"", term = term.replace('"', ""))
+}
+
+/// Returns the hits in rank order (strict hits first, then OR fallback hits)
+/// and the set of paths that only matched through the OR fallback.
+fn collect_fts(
+    store: &Store,
+    plan: &QueryPlan,
+) -> Result<(Vec<FtsHit>, HashSet<String>), Error> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut or_paths = HashSet::new();
     if !plan.fts_query.is_empty() {
         for h in fts_try(store, &plan.fts_query, CAP_FTS)? {
             if seen.insert(h.path.clone()) {
                 out.push(h);
                 if out.len() >= CAP_FTS {
-                    return Ok(out);
+                    return Ok((out, or_paths));
+                }
+            }
+        }
+        let terms: Vec<&str> = plan.fts_query.split_whitespace().collect();
+        if out.len() < OR_FALLBACK_BELOW && terms.len() >= 2 {
+            let or_q = terms
+                .iter()
+                .map(|t| fts_phrase(t))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            // bm25 order comes from the store (ORDER BY rank).
+            for h in fts_match(store, &or_q, CAP_FTS)? {
+                if out.len() >= CAP_FTS {
+                    break;
+                }
+                if seen.insert(h.path.clone()) {
+                    or_paths.insert(h.path.clone());
+                    out.push(h);
                 }
             }
         }
@@ -822,12 +871,12 @@ fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<Vec<FtsHit>, Error> {
             if seen.insert(h.path.clone()) {
                 out.push(h);
                 if out.len() >= CAP_FTS {
-                    return Ok(out);
+                    return Ok((out, or_paths));
                 }
             }
         }
     }
-    Ok(out)
+    Ok((out, or_paths))
 }
 
 fn hyphen_underscore_or_query(query: &str) -> Option<String> {
@@ -1338,10 +1387,29 @@ fn merge_path_spans(mut spans: Vec<SpanCand>) -> Vec<SpanCand> {
     out
 }
 
+/// 0: exact symbol match; 1: any strict match; 2: OR-fallback-only text match.
+fn rank_tier(s: &SpanCand) -> u8 {
+    if s.why.contains("exact_symbol") {
+        0
+    } else if s.why.contains("fts_or")
+        && !s.why.contains("fts")
+        && !s.why.contains("prefix_symbol")
+        && !s.why.contains("path_basename")
+    {
+        2
+    } else {
+        1
+    }
+}
+
 fn cmp_score_desc(a: &SpanCand, b: &SpanCand) -> std::cmp::Ordering {
-    b.score
-        .partial_cmp(&a.score)
-        .unwrap_or(std::cmp::Ordering::Equal)
+    rank_tier(a)
+        .cmp(&rank_tier(b))
+        .then_with(|| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
         .then_with(|| a.path.cmp(&b.path))
         .then_with(|| a.start_line.cmp(&b.start_line))
 }
