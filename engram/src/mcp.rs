@@ -189,7 +189,16 @@ fn call_get_context(root: &Path, id: Value, args: &Value) -> String {
                 _ => Ok(render_compact(&pkg)),
             };
             match text {
-                Ok(text) => tool_text_with_note(id, text, stale_warning(&pkg)),
+                Ok(text) => {
+                    // Compact text already carries the stale-index warning, and
+                    // the budget counts it there. JSON does not, so only JSON
+                    // gets the warning as a separate content block.
+                    let note = match format {
+                        OutputFormat::Json => stale_warning(&pkg),
+                        _ => None,
+                    };
+                    tool_text_with_note(id, text, note)
+                }
                 Err(e) => jsonrpc_error(id, -32603, &e),
             }
         }

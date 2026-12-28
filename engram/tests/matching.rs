@@ -209,3 +209,48 @@ fn new_indexes_use_porter_tokenizer() {
     let store = Store::open_read(&db).unwrap();
     assert_eq!(store.meta().unwrap().schema_version, 3);
 }
+
+#[test]
+fn or_fallback_heading_and_prefix_hits_rank_below_strict_hits() {
+    let root = repo(&[
+        (
+            "src/strict.py",
+            "def run(items):\n    # purge the cache when stale entries pile up\n    return items\n",
+        ),
+        ("src/loose.py", "def clear_cache():\n    return 1\n"),
+        ("docs/notes.md", "# Purge\n\nSome text.\n"),
+    ]);
+    let pkg = get_context(&root, "purge cache stale", 3000).unwrap();
+    let ps = paths(&pkg);
+    let pos = |p: &str| ps.iter().position(|x| x == p);
+    let strict = pos("src/strict.py").unwrap_or_else(|| panic!("strict hit missing: {ps:?}"));
+    for loose in ["src/loose.py", "docs/notes.md"] {
+        let i = pos(loose).unwrap_or_else(|| panic!("OR hit {loose} missing: {ps:?}"));
+        assert!(
+            strict < i,
+            "OR-only hit {loose} outranked strict hit: {ps:?}"
+        );
+    }
+    let why = |p: &str| {
+        pkg.items
+            .iter()
+            .find(|i| i.path == p)
+            .map(|i| i.why.clone())
+            .unwrap_or_default()
+    };
+    assert!(
+        why("src/loose.py").iter().any(|w| w == "fts_or"),
+        "{:?}",
+        why("src/loose.py")
+    );
+    assert!(
+        why("docs/notes.md").iter().any(|w| w == "fts_or"),
+        "heading OR hit must be tagged fts_or: {:?}",
+        why("docs/notes.md")
+    );
+    assert!(
+        !why("src/strict.py").iter().any(|w| w == "fts_or"),
+        "strict hit must not be tagged fts_or: {:?}",
+        why("src/strict.py")
+    );
+}

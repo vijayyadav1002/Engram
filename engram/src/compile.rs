@@ -196,6 +196,9 @@ pub fn get_context_with(
             let mut why = BTreeSet::new();
             why.insert("heading".into());
             why.insert("fts".into());
+            if or_paths.contains(&hit.path) {
+                why.insert("fts_or".into());
+            }
             let mut span = span_from_symbol(&heading, why);
             span.fts_norm = fts_norm;
             spans.push(span);
@@ -319,14 +322,14 @@ pub fn get_context_with(
                 continue;
             }
             let fts_norm = 1.0 / (1.0 + idx as f64);
-            extra.extend(fts_spans_for_hit(
-                &store,
-                hit,
-                fts_norm,
-                &plan,
-                &qtokens,
-                &[],
-            )?);
+            let mut rescued =
+                fts_spans_for_hit(&store, hit, fts_norm, &plan, &qtokens, &[])?;
+            if or_paths.contains(&hit.path) {
+                for s in &mut rescued {
+                    s.why.insert("fts_or".into());
+                }
+            }
+            extra.extend(rescued);
         }
         for s in &mut extra {
             if qtokens.iter().any(|t| stem_matches_token(&s.path, t)) {
@@ -428,7 +431,18 @@ pub fn output_tokens(pkg: &ContextPackage, format: crate::render::OutputFormat) 
 }
 
 fn set_used_tokens(pkg: &mut ContextPackage, format: crate::render::OutputFormat) {
-    pkg.used_tokens = output_tokens(pkg, format);
+    // used_tokens is itself rendered (digest header, JSON field), so writing it
+    // can change the size being measured. Iterate until the written value
+    // equals the rendered size. The size only depends on the digit count of
+    // used_tokens and never shrinks as that count grows, so the sequence is
+    // monotonic after the first step and reaches a fixed point.
+    loop {
+        let measured = output_tokens(pkg, format);
+        if measured == pkg.used_tokens {
+            break;
+        }
+        pkg.used_tokens = measured;
+    }
 }
 
 /// Drop lowest-ranked items from the end until the rendered output fits the
@@ -439,6 +453,14 @@ fn fit_output_budget(
     format: crate::render::OutputFormat,
     neighbors: &[NeighborHit],
 ) {
+    let set_git_included = |pkg: &mut ContextPackage| {
+        pkg.stats.git.included = pkg
+            .items
+            .iter()
+            .filter(|i| i.kind.as_deref() == Some("commit"))
+            .count() as u32;
+    };
+    set_git_included(pkg);
     set_used_tokens(pkg, format);
     while pkg.used_tokens > budget_tokens && !pkg.items.is_empty() {
         let removed = pkg.items.pop().expect("non-empty");
@@ -451,14 +473,10 @@ fn fit_output_budget(
         pkg.stats.dropped_for_budget += 1;
         pkg.edges = package_edges(&pkg.items, neighbors);
         pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
+        // git.included is rendered in JSON, so update it before measuring.
+        set_git_included(pkg);
         set_used_tokens(pkg, format);
     }
-    let included = pkg
-        .items
-        .iter()
-        .filter(|i| i.kind.as_deref() == Some("commit"))
-        .count() as u32;
-    pkg.stats.git.included = included;
 }
 
 #[derive(Debug, Clone)]
@@ -1441,11 +1459,9 @@ fn merge_path_spans(mut spans: Vec<SpanCand>) -> Vec<SpanCand> {
 fn rank_tier(s: &SpanCand) -> u8 {
     if s.why.contains("exact_symbol") {
         0
-    } else if s.why.contains("fts_or")
-        && !s.why.contains("fts")
-        && !s.why.contains("prefix_symbol")
-        && !s.why.contains("path_basename")
-    {
+    } else if s.why.contains("fts_or") && !s.why.contains("path_basename") {
+        // OR-fallback spans also carry `fts` (and may carry `prefix_symbol`),
+        // so only a basename match keeps them out of this tier.
         2
     } else {
         1

@@ -271,9 +271,14 @@ fn mcp_compact_output_stays_within_budget_and_warns_when_stale() {
     )
     .unwrap();
     let stale = mcp_text(&root, r#"{"query":"createSession"}"#);
-    assert_eq!(stale.len(), 2, "{stale:?}");
-    assert!(stale[0].contains(engram::render::STALE_INDEX_WARNING), "{}", stale[0]);
-    assert_eq!(stale[1], engram::render::STALE_INDEX_WARNING);
+    // Compact text already embeds the warning; it must not be repeated.
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert_eq!(
+        stale[0].matches(engram::render::STALE_INDEX_WARNING).count(),
+        1,
+        "{}",
+        stale[0]
+    );
 }
 
 #[test]
@@ -304,4 +309,150 @@ fn cli_json_shape_is_unchanged_and_output_fits_budget() {
         let pkg: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(pkg["used_tokens"].as_u64().unwrap() <= budget as u64);
     }
+}
+
+fn four_session_repo() -> PathBuf {
+    let root = tempfile_dir();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    for i in 1..=4 {
+        std::fs::write(
+            root.join(format!("src/s{i}.ts")),
+            format!("export function createSession{i}(user) {{\n  return {{ id: user, n: {i} }};\n}}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(root.join(".engram")).unwrap();
+    Store::create(&root.join(".engram/index.sqlite"), root.to_str().unwrap()).unwrap();
+    index_repo(&root, true).unwrap();
+    root
+}
+
+fn make_stale(root: &PathBuf) {
+    for i in 1..=4 {
+        std::fs::write(
+            root.join(format!("src/s{i}.ts")),
+            format!(
+                "export function createSession{i}(user) {{\n  return {{ id: user, n: {i}, changed: true }};\n}}\n"
+            ),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn mcp_stale_warning_is_sent_once_and_counted_in_budget() {
+    let root = four_session_repo();
+    make_stale(&root);
+    let warning = engram::render::STALE_INDEX_WARNING;
+    for budget in [60u32, 200, 3000] {
+        // Compact: warning lives in content[0] only.
+        let compact = mcp_text(
+            &root,
+            &format!(r#"{{"query":"createSession","budget_tokens":{budget}}}"#),
+        );
+        assert_eq!(compact.len(), 1, "budget {budget}: {compact:?}");
+        assert_eq!(
+            compact[0].matches(warning).count(),
+            1,
+            "budget {budget}: compact must carry the warning once: {}",
+            compact[0]
+        );
+        let sent = compact.join("\n");
+        let est = sent.chars().count().div_ceil(4) as u32;
+        assert!(est <= budget, "budget {budget}: compact sent {est} tokens");
+
+        // JSON: package JSON does not embed the warning text, so it rides in content[1], once.
+        let full = mcp_text(
+            &root,
+            &format!(r#"{{"query":"createSession","budget_tokens":{budget},"format":"json"}}"#),
+        );
+        assert_eq!(full.len(), 2, "budget {budget}: {full:?}");
+        let pkg: serde_json::Value = serde_json::from_str(&full[0]).unwrap();
+        assert_eq!(pkg["stats"]["stale_index"], true);
+        assert!(!full[0].contains(warning), "{}", full[0]);
+        assert_eq!(full[1], warning);
+        let sent = full.join("\n");
+        let est = sent.chars().count().div_ceil(4) as u32;
+        if !pkg["items"].as_array().unwrap().is_empty() {
+            assert!(est <= budget, "budget {budget}: json sent {est} tokens");
+        }
+        assert_eq!(pkg["used_tokens"].as_u64().unwrap(), est as u64, "budget {budget}");
+    }
+}
+
+#[test]
+fn used_tokens_matches_rendered_size_across_digit_widths() {
+    let root = four_session_repo();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_engram"))
+            .arg("get-context")
+            .args(args)
+            .current_dir(&root)
+            .env_remove("ENGRAM_ROOT")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let check = |stale: bool| {
+        for budget in 20u32..1200 {
+            let b = budget.to_string();
+            // CLI --json: println! adds one trailing newline that is not part of the package.
+            let json = run(&["createSession", "--json", "--budget", &b]);
+            let json = json.strip_suffix('\n').unwrap_or(&json);
+            let pkg: serde_json::Value = serde_json::from_str(json).unwrap();
+            let est = json.chars().count().div_ceil(4) as u32;
+            let used = pkg["used_tokens"].as_u64().unwrap() as u32;
+            let items = pkg["items"].as_array().unwrap().len();
+            // When stale, CLI --json prints the warning on stderr; used_tokens counts it.
+            let warn = if stale {
+                1 + engram::render::STALE_INDEX_WARNING.chars().count()
+            } else {
+                0
+            };
+            let est_with_warning = (json.chars().count() + warn).div_ceil(4) as u32;
+            assert_eq!(used, est_with_warning, "json budget {budget} stale {stale}: used {used}, rendered {est_with_warning} (stdout {est})");
+            if items > 0 {
+                assert!(est_with_warning <= budget, "json budget {budget} stale {stale}: rendered {est_with_warning}");
+            }
+
+            let digest = run(&["createSession", "--budget", &b]);
+            let est = digest.chars().count().div_ceil(4) as u32;
+            let used: u32 = digest
+                .lines()
+                .nth(1)
+                .unwrap()
+                .rsplit("used ")
+                .next()
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(used, est, "digest budget {budget} stale {stale}: used {used}, rendered {est}");
+            if digest.contains("\n## ") {
+                assert!(est <= budget, "digest budget {budget} stale {stale}: rendered {est}");
+            }
+
+            for format in ["compact", "json"] {
+                let blocks = mcp_text(
+                    &root,
+                    &format!(r#"{{"query":"createSession","budget_tokens":{budget},"format":"{format}"}}"#),
+                );
+                let sent = blocks.join("\n");
+                let est = sent.chars().count().div_ceil(4) as u32;
+                if format == "json" {
+                    let pkg: serde_json::Value = serde_json::from_str(&blocks[0]).unwrap();
+                    let used = pkg["used_tokens"].as_u64().unwrap() as u32;
+                    assert_eq!(used, est, "mcp json budget {budget} stale {stale}: used {used}, sent {est}");
+                    if !pkg["items"].as_array().unwrap().is_empty() {
+                        assert!(est <= budget, "mcp json budget {budget} stale {stale}: sent {est}");
+                    }
+                } else if blocks[0].contains("src/") {
+                    assert!(est <= budget, "mcp compact budget {budget} stale {stale}: sent {est}");
+                }
+            }
+        }
+    };
+    check(false);
+    make_stale(&root);
+    check(true);
 }
