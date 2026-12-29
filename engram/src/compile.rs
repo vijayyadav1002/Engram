@@ -1318,9 +1318,10 @@ fn reserve_source_hits(
     if plan.fts_query.is_empty() {
         return Ok(());
     }
+    // Tests and fixtures are not the implementation this reserve is holding open.
     let present = out
         .iter()
-        .filter(|hit| !is_manifest_or_doc(&hit.path))
+        .filter(|hit| !is_manifest_or_doc(&hit.path) && !is_test_or_fixture(&hit.path))
         .count();
     if present >= SOURCE_RESERVE {
         return Ok(());
@@ -1329,7 +1330,10 @@ fn reserve_source_hits(
     let wide = fts_try(store, &plan.fts_query, WIDE_FTS)?;
     let mut extra = Vec::new();
     for hit in wide {
-        if seen.contains(&hit.path) || is_manifest_or_doc(&hit.path) {
+        if seen.contains(&hit.path)
+            || is_manifest_or_doc(&hit.path)
+            || is_test_or_fixture(&hit.path)
+        {
             continue;
         }
         extra.push(hit);
@@ -1834,6 +1838,13 @@ fn dedupe_spans(spans: Vec<SpanCand>) -> Vec<SpanCand> {
 }
 
 fn merge_path_spans(mut spans: Vec<SpanCand>) -> Vec<SpanCand> {
+    // `<file>` covers the whole file. Left in beside a real symbol, it swallows that symbol.
+    let has_named = spans
+        .iter()
+        .any(|s| s.symbol.as_deref().is_some_and(|name| name != "<file>"));
+    if has_named {
+        spans.retain(|s| s.symbol.as_deref() != Some("<file>"));
+    }
     let symbols: Vec<SpanCand> = spans
         .iter()
         .filter(|s| s.symbol.is_some())

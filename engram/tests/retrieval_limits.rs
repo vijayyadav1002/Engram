@@ -374,3 +374,74 @@ fn trim_keeps_matching_signatures_and_code_ahead_of_docstring() {
     );
     assert!(!text.contains("padding_line"), "{text}");
 }
+
+/// A module span covers every line. It must not swallow a large class in the same file.
+#[test]
+fn file_span_does_not_absorb_a_large_class() {
+    let class = large_class(
+        "Ledger",
+        "",
+        &[("post(self)", "return entry")],
+        "padding_line",
+    );
+    let source = format!(
+        "def outside_helper():\n    return \"OUTSIDE_MARKER\"\n\n{class}\nkept = Ledger()\n"
+    );
+    let root = repo(&[("src/ledger.py", &source)]);
+    let pkg = get_context(&root, "Ledger", 2000).unwrap();
+    assert!(pkg.used_tokens <= 2000, "used {}", pkg.used_tokens);
+    let text = symbol_text(&pkg, "Ledger");
+    assert!(
+        text.contains("class Ledger:"),
+        "file span absorbed the class: symbols {:?}\n{text}",
+        pkg.items
+            .iter()
+            .map(|item| item.symbol.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        text.contains("def post(self)"),
+        "class methods were lost: {text}"
+    );
+    assert!(
+        !text.contains("OUTSIDE_MARKER"),
+        "file span widened over the class: {text}"
+    );
+    assert!(!text.contains("padding_line"), "{text}");
+}
+
+/// Tests that outrank the implementation are not the source reserve.
+#[test]
+fn source_reserve_skips_tests_when_docs_and_tests_outrank_source() {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for i in 0..10 {
+        files.push((
+            format!("docs/note_{i:02}.md"),
+            "widget pipeline invoked\nwidget pipeline invoked\n".to_string(),
+        ));
+    }
+    for i in 0..20 {
+        files.push((
+            format!("tests/test_pipeline_{i:02}.py"),
+            "def test_flow():\n    \"\"\"widget pipeline invoked\"\"\"\n    return 1\n".to_string(),
+        ));
+    }
+    let mut source = String::from(
+        "def run_flow():\n    \"\"\"Run the widget pipeline invoked.\"\"\"\n    return 1\n",
+    );
+    for i in 0..800 {
+        source.push_str(&format!("    unrelated_{i} = {i}\n"));
+    }
+    files.push(("src/pipeline.py".into(), source));
+    let borrowed: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, c)| (p.as_str(), c.as_str()))
+        .collect();
+    let root = repo(&borrowed);
+    let pkg = get_context(&root, "how is the widget pipeline invoked?", 3000).unwrap();
+    let ps = paths(&pkg);
+    assert!(
+        ps.iter().any(|p| p == "src/pipeline.py"),
+        "tests filled the source reserve: {ps:?}"
+    );
+}
