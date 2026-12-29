@@ -104,11 +104,7 @@ fn yaml_key_text(source: &str, pair: Node<'_>) -> Option<String> {
         "double_quote_scalar" | "single_quote_scalar" => {
             strip_one_quote_pair(&text(source, node)).to_string()
         }
-        "string_scalar"
-        | "boolean_scalar"
-        | "integer_scalar"
-        | "float_scalar"
-        | "null_scalar"
+        "string_scalar" | "boolean_scalar" | "integer_scalar" | "float_scalar" | "null_scalar"
         | "timestamp_scalar" => text(source, node),
         "plain_scalar" => text(source, node),
         _ => text(source, node),
@@ -127,9 +123,9 @@ fn unwrap_yaml(node: Node<'_>) -> Node<'_> {
         match cur.kind() {
             "flow_node" | "block_node" | "plain_scalar" => {
                 let mut walk = cur.walk();
-                let next = cur.named_children(&mut walk).find(|c| {
-                    !matches!(c.kind(), "comment" | "anchor" | "tag")
-                });
+                let next = cur
+                    .named_children(&mut walk)
+                    .find(|c| !matches!(c.kind(), "comment" | "anchor" | "tag"));
                 match next {
                     Some(n) => cur = n,
                     None => return cur,

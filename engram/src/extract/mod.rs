@@ -246,7 +246,10 @@ def helper():
         assert!(names.contains(&"scripts"), "{names:?}");
         assert!(names.contains(&"scripts.test"), "{names:?}");
         assert!(names.contains(&"name"), "{names:?}");
-        assert!(!names.contains(&"test"), "bare nested key must not be a symbol: {names:?}");
+        assert!(
+            !names.contains(&"test"),
+            "bare nested key must not be a symbol: {names:?}"
+        );
         assert!(ext.symbols.iter().all(|s| s.name != "<file>"));
         assert!(ext.symbols.iter().all(|s| s.kind == SymbolKind::Heading));
         assert!(ext
@@ -255,14 +258,20 @@ def helper():
             .all(|s| s.signature.as_deref() == Some("key")));
         let scripts = ext.symbols.iter().find(|s| s.name == "scripts").unwrap();
         let slice = &src[scripts.start_byte as usize..scripts.end_byte as usize];
-        assert!(slice.contains("\"test\""), "span must be the pair, got {slice:?}");
+        assert!(
+            slice.contains("\"test\""),
+            "span must be the pair, got {slice:?}"
+        );
     }
 
     #[test]
     fn json_nested_mapping_and_array_and_root() {
         let deps = crate::extract::json::extract(r#"{ "dependencies": { "react": "18" } }"#);
         let names = heading_names(&deps);
-        assert!(names.contains(&"dependencies") && names.contains(&"dependencies.react"), "{names:?}");
+        assert!(
+            names.contains(&"dependencies") && names.contains(&"dependencies.react"),
+            "{names:?}"
+        );
 
         let items = crate::extract::json::extract(r#"{ "items": [ { "id": 1 } ] }"#);
         let names = heading_names(&items);
@@ -310,7 +319,12 @@ def helper():
         assert!(names.contains(&"services"), "{names:?}");
         assert!(names.contains(&"services.web"), "{names:?}");
         assert!(!names.contains(&"web"), "{names:?}");
-        assert!(!names.iter().any(|n| *n == "services.web.port" || *n == "port"), "{names:?}");
+        assert!(
+            !names
+                .iter()
+                .any(|n| *n == "services.web.port" || *n == "port"),
+            "{names:?}"
+        );
         let svc = block.symbols.iter().find(|s| s.name == "services").unwrap();
         assert_eq!(svc.kind, SymbolKind::Heading);
         assert_eq!(svc.signature.as_deref(), Some("key"));
@@ -347,7 +361,10 @@ def helper():
         let names = heading_names(&quoted);
         assert!(names.contains(&"web"), "{names:?}");
         assert!(names.contains(&"svc"), "{names:?}");
-        assert!(!names.iter().any(|n| n.contains('"') || n.contains('\'')), "{names:?}");
+        assert!(
+            !names.iter().any(|n| n.contains('"') || n.contains('\'')),
+            "{names:?}"
+        );
     }
 
     #[test]
@@ -420,7 +437,10 @@ scalar DateTime
                 && s.kind == SymbolKind::Type
                 && s.signature.as_deref() == Some("input")
         }));
-        assert!(ext.symbols.iter().any(|s| s.name == "CreateBookingInput.checkIn"));
+        assert!(ext
+            .symbols
+            .iter()
+            .any(|s| s.name == "CreateBookingInput.checkIn"));
         assert!(ext.symbols.iter().any(|s| {
             s.name == "DateTime"
                 && s.kind == SymbolKind::Type
@@ -440,11 +460,17 @@ type Query {
         let ext = crate::extract::graphql::extract(src);
         assert_eq!(ext.status, ParseStatus::Graph);
         assert!(!ext.symbols.iter().any(|s| s.name == "Reservation"));
-        assert!(!ext.symbols.iter().any(|s| s.name == "auth" || s.name == "@auth"));
+        assert!(!ext
+            .symbols
+            .iter()
+            .any(|s| s.name == "auth" || s.name == "@auth"));
         assert!(ext.symbols.iter().any(|s| s.name == "Query"));
         assert!(ext.symbols.iter().any(|s| s.name == "Query.reservation"));
         assert!(!ext.symbols.iter().any(|s| s.name == "Query.reservation.id"));
-        assert!(!ext.symbols.iter().any(|s| s.name == "id" || s.name.ends_with(".id")));
+        assert!(!ext
+            .symbols
+            .iter()
+            .any(|s| s.name == "id" || s.name.ends_with(".id")));
     }
 
     #[test]
@@ -486,10 +512,7 @@ fragment ReservationFields on Reservation { id name }
         let src = "query { reservation { id } }\n{ leftover }\n";
         let ext = crate::extract::graphql::extract(src);
         assert_eq!(ext.status, ParseStatus::Graph);
-        assert!(!ext
-            .symbols
-            .iter()
-            .any(|s| s.kind == SymbolKind::Function));
+        assert!(!ext.symbols.iter().any(|s| s.kind == SymbolKind::Function));
         assert!(!ext.symbols.iter().any(|s| s.name == "reservation"));
     }
 
@@ -508,9 +531,10 @@ fragment ReservationFields on Reservation { id }
                 && e.kind == EdgeKind::Import
                 && e.confidence == crate::types::Confidence::High
         }));
-        assert!(ext.edges.iter().any(|e| {
-            e.src_name == "Reservation" && e.dst_name == "Timestamped"
-        }));
+        assert!(ext
+            .edges
+            .iter()
+            .any(|e| { e.src_name == "Reservation" && e.dst_name == "Timestamped" }));
         assert!(ext.edges.iter().any(|e| {
             e.src_name == "ReservationFields"
                 && e.dst_name == "Reservation"
@@ -533,13 +557,11 @@ mutation CreateBooking { createBooking { id } }
                 && e.kind == EdgeKind::Call
                 && e.confidence == crate::types::Confidence::Low
         }));
-        assert!(!ext
+        assert!(!ext.edges.iter().any(|e| e.dst_name == "Query.hotel"));
+        assert!(!ext.edges.iter().any(|e| e.src_name == "OnlyFrag"));
+        assert!(ext
             .edges
             .iter()
-            .any(|e| e.dst_name == "Query.hotel"));
-        assert!(!ext.edges.iter().any(|e| e.src_name == "OnlyFrag"));
-        assert!(ext.edges.iter().any(|e| {
-            e.src_name == "CreateBooking" && e.dst_name == "Mutation.createBooking"
-        }));
+            .any(|e| { e.src_name == "CreateBooking" && e.dst_name == "Mutation.createBooking" }));
     }
 }

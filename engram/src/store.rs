@@ -49,7 +49,7 @@ CREATE TABLE edges (
 CREATE VIRTUAL TABLE file_fts USING fts5(
   path,
   content,
-  tokenize = 'unicode61'
+  tokenize = 'porter unicode61'
 );
 
 CREATE INDEX idx_symbols_name ON symbols(name COLLATE NOCASE);
@@ -74,7 +74,7 @@ CREATE TABLE IF NOT EXISTS commit_files (
   PRIMARY KEY (commit_id, path)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS commit_fts USING fts5(
-  sha, subject, body, tokenize = 'unicode61'
+  sha, subject, body, tokenize = 'porter unicode61'
 );
 "#;
 
@@ -159,7 +159,7 @@ pub struct CommitHit {
 }
 
 impl Store {
-    pub const SCHEMA_VERSION: i64 = 2;
+    pub const SCHEMA_VERSION: i64 = 3;
 
     pub fn create(path: &Path, root: &str) -> Result<Store, Error> {
         let conn = Connection::open(path).map_err(map_db)?;
@@ -222,9 +222,16 @@ impl Store {
             .conn
             .query_row("SELECT schema_version FROM meta LIMIT 1", [], |r| r.get(0))
             .map_err(map_db)?;
-        if version >= 2 {
+        if version >= Self::SCHEMA_VERSION {
             return Ok(());
         }
+        if version < 2 {
+            self.migrate_to_2()?;
+        }
+        self.migrate_to_3()
+    }
+
+    fn migrate_to_2(&self) -> Result<(), Error> {
         self.conn.execute_batch(COMMIT_DDL).map_err(map_db)?;
         let _ = self
             .conn
@@ -240,6 +247,56 @@ impl Store {
         self.conn
             .execute("UPDATE meta SET schema_version = 2", [])
             .map_err(map_db)?;
+        Ok(())
+    }
+
+    /// Schema 3: rebuild both FTS tables with the porter stemmer, keeping every
+    /// indexed row, so existing indexes gain stemming without a forced reindex.
+    fn migrate_to_3(&self) -> Result<(), Error> {
+        self.conn.execute_batch(COMMIT_DDL).map_err(map_db)?;
+        // Legacy fixture databases may lack file_fts; real schema 1 and 2 indexes have it.
+        let has_file_fts: bool = self
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'file_fts'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(map_db)?
+            > 0;
+        let tx = self.conn.unchecked_transaction().map_err(map_db)?;
+        if !has_file_fts {
+            tx.execute_batch(
+                "CREATE VIRTUAL TABLE file_fts USING fts5(
+                   path, content, tokenize = 'porter unicode61'
+                 );
+                 UPDATE meta SET schema_version = 3;",
+            )
+            .map_err(map_db)?;
+            tx.commit().map_err(map_db)?;
+            return Ok(());
+        }
+        tx.execute_batch(
+            "CREATE TABLE file_fts_v3_copy AS SELECT rowid, path, content FROM file_fts;
+             DROP TABLE file_fts;
+             CREATE VIRTUAL TABLE file_fts USING fts5(
+               path, content, tokenize = 'porter unicode61'
+             );
+             INSERT INTO file_fts (rowid, path, content)
+               SELECT rowid, path, content FROM file_fts_v3_copy;
+             DROP TABLE file_fts_v3_copy;
+             CREATE TABLE commit_fts_v3_copy AS SELECT rowid, sha, subject, body FROM commit_fts;
+             DROP TABLE commit_fts;
+             CREATE VIRTUAL TABLE commit_fts USING fts5(
+               sha, subject, body, tokenize = 'porter unicode61'
+             );
+             INSERT INTO commit_fts (rowid, sha, subject, body)
+               SELECT rowid, sha, subject, body FROM commit_fts_v3_copy;
+             DROP TABLE commit_fts_v3_copy;
+             UPDATE meta SET schema_version = 3;",
+        )
+        .map_err(map_db)?;
+        tx.commit().map_err(map_db)?;
         Ok(())
     }
 
@@ -1000,7 +1057,7 @@ mod tests {
     fn create_schema_and_cascade_delete() {
         let path = tmp_db();
         let store = Store::create(&path, "/tmp/proj").unwrap();
-        assert_eq!(store.meta().unwrap().schema_version, 2);
+        assert_eq!(store.meta().unwrap().schema_version, 3);
 
         let id = store
             .upsert_file(&FileRow {
@@ -1138,11 +1195,11 @@ mod tests {
     }
 
     #[test]
-    fn create_is_schema_2_with_commit_tables() {
+    fn create_is_schema_3_with_commit_tables() {
         let db = tmp_db();
         let store = Store::create(&db, "/tmp/proj").unwrap();
         let meta = store.meta().unwrap();
-        assert_eq!(meta.schema_version, 2);
+        assert_eq!(meta.schema_version, 3);
         assert_eq!(meta.commit_count, 0);
         assert_eq!(meta.git_status, "absent");
         store
@@ -1259,7 +1316,7 @@ mod tests {
         drop(conn);
         let store = Store::open_write(&db).unwrap();
         let meta = store.meta().unwrap();
-        assert_eq!(meta.schema_version, 2);
+        assert_eq!(meta.schema_version, 3);
         assert!(store.search_commits_fts("x", 5).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

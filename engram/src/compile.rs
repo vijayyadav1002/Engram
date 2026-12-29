@@ -19,7 +19,7 @@ pub const CAP_SYMBOLS: usize = 50;
 pub const CAP_FTS: usize = 30;
 const ALIAS_CANDIDATES: usize = 500;
 pub const CAP_NEIGHBORS: usize = 40;
-pub const DEFAULT_BUDGET: u32 = 3000;
+pub const DEFAULT_BUDGET: u32 = 2000;
 pub const MAX_JSON_BYTES: usize = 16_384;
 
 const FTS_SPAN_LINES: u32 = 40;
@@ -28,12 +28,128 @@ const FTS_SPAN_LINES: u32 = 40;
 pub struct QueryPlan {
     pub symbol_terms: Vec<String>,
     pub fts_query: String,
+    /// Common words left out of the strict query. They add a small score when
+    /// a span also matches a distinctive term. Empty when they are the whole
+    /// query, so that query is searched at full weight.
+    pub common_terms: Vec<String>,
     pub path_hints: Vec<String>,
 }
 
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "is", "in", "for", "of", "where", "how", "what",
+    "the",
+    "a",
+    "an",
+    "is",
+    "in",
+    "for",
+    "of",
+    "where",
+    "how",
+    "what",
+    // Common English question and function words. Left in, these become
+    // required AND terms and plain-English questions match nothing.
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "am",
+    "do",
+    "does",
+    "did",
+    "done",
+    "when",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "why",
+    "can",
+    "could",
+    "should",
+    "would",
+    "will",
+    "shall",
+    "may",
+    "might",
+    "must",
+    "have",
+    "has",
+    "had",
+    "and",
+    "or",
+    "but",
+    "if",
+    "then",
+    "than",
+    "so",
+    "to",
+    "from",
+    "by",
+    "with",
+    "at",
+    "on",
+    "as",
+    "into",
+    "about",
+    "it",
+    "its",
+    "this",
+    "that",
+    "these",
+    "those",
+    "there",
+    "here",
+    "not",
+    "i",
+    "we",
+    "you",
+    "they",
+    "my",
+    "our",
+    "your",
+    "me",
+    "us",
+    "any",
+    "some",
+    "all",
+    "get",
+    "work",
+    "works",
+    "happen",
+    "happens",
+    // Instruction words that are not domain nouns. "names" stays here;
+    // "name" is a common word and is down-weighted instead of deleted.
+    "names",
+    "files",
+    "functions",
+    "method",
+    "methods",
+    "used",
+    "using",
+    "still",
 ];
+
+/// Domain words that show up in almost every repository. They stay in the
+/// query, but they are not required AND terms when a rarer word is present,
+/// and a sentence-initial one ("Name the file") is not an exact symbol.
+const COMMON_WORDS: &[&str] = &[
+    "user",
+    "users",
+    "new",
+    "name",
+    "file",
+    "function",
+    "code",
+    "current",
+    "application",
+    "repository",
+];
+
+/// When the strict AND query returns fewer than this many files, OR results
+/// (ranked by bm25) are appended below the strict hits.
+const OR_FALLBACK_BELOW: usize = 3;
 
 /// Deterministic query plan: quoted strings and CamelCase/`snake_case` tokens
 /// become symbol terms; path-like tokens become hints; the rest is FTS.
@@ -41,29 +157,60 @@ pub fn plan_query(query: &str) -> QueryPlan {
     let mut symbol_terms = Vec::new();
     let mut path_hints = Vec::new();
     let mut fts_parts = Vec::new();
+    let mut common_parts = Vec::new();
+    let mut dropped = Vec::new();
 
     let (quoted, rest) = extract_quoted(query);
     for q in quoted {
         push_unique(&mut symbol_terms, q);
     }
 
+    // A capitalized common word that opens a sentence ("Name the file") is an
+    // instruction. The same word later ("the User model") is an identifier.
+    let mut sentence_start = true;
     for raw in rest.split_whitespace() {
+        let initial = sentence_start;
+        sentence_start = raw.ends_with(['.', '?', '!']);
         let token = trim_token(raw);
         if token.is_empty() {
             continue;
         }
         if is_path_hint(&token) {
             push_unique(&mut path_hints, token);
+        } else if is_stopword(&token) {
+            push_unique(&mut dropped, token);
+        } else if is_common_word(&token) {
+            if is_symbol_term(&token) && !initial {
+                push_unique(&mut symbol_terms, token.clone());
+            }
+            push_unique(&mut common_parts, token);
         } else if is_symbol_term(&token) {
             push_unique(&mut symbol_terms, token);
-        } else if !is_stopword(&token) {
+        } else {
             fts_parts.push(token);
+        }
+    }
+
+    // Filtering must not erase the query. A question that is only common
+    // words ("user", "how do I get all users?") searches those words at full
+    // weight. A question that is only function words keeps those too.
+    if symbol_terms.is_empty() && fts_parts.is_empty() {
+        if common_parts.is_empty() {
+            fts_parts.append(&mut dropped);
+        } else {
+            for token in common_parts.drain(..) {
+                if is_symbol_term(&token) {
+                    push_unique(&mut symbol_terms, token.clone());
+                }
+                fts_parts.push(token);
+            }
         }
     }
 
     QueryPlan {
         symbol_terms,
         fts_query: fts_parts.join(" "),
+        common_terms: common_parts,
         path_hints,
     }
 }
@@ -85,6 +232,8 @@ pub fn search_code(root: &Path, query: &str, limit: usize) -> Result<Vec<FtsHit>
 pub struct GetContextOpts {
     pub include_palace: Option<bool>,
     pub palace_search: Option<Arc<dyn PalaceSearch>>,
+    /// Output the budget is counted against. Defaults to the CLI digest.
+    pub format: crate::render::OutputFormat,
 }
 
 pub fn get_context(root: &Path, query: &str, budget_tokens: u32) -> Result<ContextPackage, Error> {
@@ -122,7 +271,7 @@ pub fn get_context_with(
     let accepted_ids: HashSet<i64> = by_id.keys().copied().collect();
 
     let alias_only = alias_syms.iter().filter(|a| !a.prefix).count();
-    let fts_hits = collect_fts(&store, &plan)?;
+    let (fts_hits, or_paths) = collect_fts(&store, &plan, is_code_behavior(query))?;
     let (neighbor_cands, mut neighbor_edges) = collect_neighbors(&store, &symbol_hits, &mut by_id)?;
 
     let mut terms_for_heading = plan.symbol_terms.clone();
@@ -161,24 +310,41 @@ pub fn get_context_with(
     for w in plan.fts_query.split_whitespace() {
         push_unique(&mut fts_terms, w.to_string());
     }
+    let coverage = coverage_terms(&plan);
 
     for (idx, hit) in fts_hits.iter().enumerate() {
         let fts_norm = 1.0 / (1.0 + idx as f64);
-        let file_spans = fts_spans_for_hit(&store, hit, fts_norm, &plan, &fts_terms, &alias_words)?;
+        let mut file_spans =
+            fts_spans_for_hit(&store, hit, fts_norm, &plan, &fts_terms, &alias_words)?;
+        if or_paths.contains(&hit.path) {
+            for s in &mut file_spans {
+                s.why.insert("fts_or".into());
+            }
+        }
         if file_spans.iter().any(|s| s.symbol.is_some()) {
             spans.extend(file_spans);
-            continue;
-        }
-        if let Some(heading) = heading_in_file(&store, &hit.path, &terms_for_heading, &symbol_hits)?
+        } else if let Some(heading) =
+            heading_in_file(&store, &hit.path, &terms_for_heading, &symbol_hits)?
         {
             let mut why = BTreeSet::new();
             why.insert("heading".into());
             why.insert("fts".into());
+            if or_paths.contains(&hit.path) {
+                why.insert("fts_or".into());
+            }
             let mut span = span_from_symbol(&heading, why);
             span.fts_norm = fts_norm;
             spans.push(span);
         } else {
             spans.extend(file_spans);
+        }
+        for mut excerpt in excerpt_span(root, &store, &hit.path, &coverage)? {
+            excerpt.fts_norm = fts_norm;
+            excerpt.why.insert("fts".into());
+            if or_paths.contains(&hit.path) {
+                excerpt.why.insert("fts_or".into());
+            }
+            spans.push(excerpt);
         }
     }
 
@@ -264,6 +430,8 @@ pub fn get_context_with(
     for s in &mut scored {
         rescore(s, &plan.path_hints, &top_files);
     }
+    classify_noise(&mut scored, root, query);
+    annotate_coverage(&mut scored, root, &plan);
     scored.sort_by(|a, b| cmp_score_desc(a, b));
 
     let files_considered = scored
@@ -296,14 +464,13 @@ pub fn get_context_with(
                 continue;
             }
             let fts_norm = 1.0 / (1.0 + idx as f64);
-            extra.extend(fts_spans_for_hit(
-                &store,
-                hit,
-                fts_norm,
-                &plan,
-                &qtokens,
-                &[],
-            )?);
+            let mut rescued = fts_spans_for_hit(&store, hit, fts_norm, &plan, &qtokens, &[])?;
+            if or_paths.contains(&hit.path) {
+                for s in &mut rescued {
+                    s.why.insert("fts_or".into());
+                }
+            }
+            extra.extend(rescued);
         }
         for s in &mut extra {
             if qtokens.iter().any(|t| stem_matches_token(&s.path, t)) {
@@ -311,7 +478,9 @@ pub fn get_context_with(
             }
             rescore(s, &plan.path_hints, &top_files);
         }
+        classify_noise(&mut extra, root, query);
         first_pass.extend(extra);
+        annotate_coverage(&mut first_pass, root, &plan);
         first_pass.sort_by(|a, b| cmp_score_desc(a, b));
         let mut per_path: HashMap<String, usize> = HashMap::new();
         let mut rescued = Vec::new();
@@ -335,19 +504,20 @@ pub fn get_context_with(
         &first_pass,
         root,
         &store,
-        budget_tokens,
+        u32::MAX,
         &mut items,
         &mut used_tokens,
         &mut dropped_for_budget,
         &mut stale_omitted,
         &mut fresh_cache,
     )?;
+    let overflow = cap_per_file(overflow, &first_pass);
     if !stopped && used_tokens < budget_tokens {
         fill_items(
             &overflow,
             root,
             &store,
-            budget_tokens,
+            u32::MAX,
             &mut items,
             &mut used_tokens,
             &mut dropped_for_budget,
@@ -376,7 +546,8 @@ pub fn get_context_with(
     pkg.edges = package_edges(&pkg.items, &neighbor_edges);
     pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
 
-    enforce_json_cap(&mut pkg, &neighbor_edges);
+    let terms = coverage_terms(&plan);
+    enforce_json_cap(&mut pkg, &neighbor_edges, &terms);
     let included = pkg
         .items
         .iter()
@@ -392,8 +563,247 @@ pub fn get_context_with(
         commits_considered,
         included,
     };
-    attach_palace(&mut pkg, root, query, budget_tokens, &opts, &neighbor_edges);
+    attach_palace(
+        &mut pkg,
+        root,
+        query,
+        budget_tokens,
+        &opts,
+        &neighbor_edges,
+        &terms,
+    );
+    if is_why_or_history(query) {
+        // Commits and ADRs answer a why question. Do not move code in front
+        // of them. Still pin code that already ranks ahead, so the budget
+        // keeps the explanation.
+        let split = pkg
+            .items
+            .iter()
+            .position(is_history_item)
+            .unwrap_or(pkg.items.len());
+        let mut head: Vec<_> = pkg.items.drain(..split).collect();
+        pin_best_coverage(&mut head, root, query, &plan);
+        head.append(&mut pkg.items);
+        pkg.items = head;
+    } else if asks_for_docs(query) {
+        // Docs stay in front. Pinning source over them would undo that.
+        pin_code_ahead_of_commits(&mut pkg.items);
+    } else {
+        // Commits sort with source and used to fill the budget before the code
+        // that answers the question. Keep two, after the code.
+        pin_code_ahead_of_commits(&mut pkg.items);
+        // The span that contains the question's words has to survive the budget
+        // trim. Exact symbol hits stay in front of it.
+        pin_best_coverage(&mut pkg.items, root, query, &plan);
+    }
+    fit_output_budget(
+        &mut pkg,
+        budget_tokens,
+        opts.format,
+        &neighbor_edges,
+        &terms,
+    );
     Ok(pkg)
+}
+
+/// Estimated tokens of the output pkg produces in format.
+pub fn output_tokens(pkg: &ContextPackage, format: crate::render::OutputFormat) -> u32 {
+    crate::render::estimate_tokens(&crate::render::render_for_budget(pkg, format))
+}
+
+fn set_used_tokens(pkg: &mut ContextPackage, format: crate::render::OutputFormat) {
+    // used_tokens is itself rendered (digest header, JSON field), so writing it
+    // can change the size being measured. Iterate until the written value
+    // equals the rendered size. The size only depends on the digit count of
+    // used_tokens and never shrinks as that count grows, so the sequence is
+    // monotonic after the first step and reaches a fixed point.
+    loop {
+        let measured = output_tokens(pkg, format);
+        if measured == pkg.used_tokens {
+            break;
+        }
+        pkg.used_tokens = measured;
+    }
+}
+
+/// Keep at most two commit spans, and put them after code so a budget trim
+/// drops commit messages before the span that answers the question.
+fn pin_code_ahead_of_commits(items: &mut Vec<ContextItem>) {
+    let mut code = Vec::with_capacity(items.len());
+    let mut commits = Vec::new();
+    for item in items.drain(..) {
+        let is_commit = item.path.starts_with("git://") || item.kind.as_deref() == Some("commit");
+        if is_commit {
+            if commits.len() < MAX_PACKAGE_COMMITS {
+                commits.push(item);
+            }
+        } else {
+            code.push(item);
+        }
+    }
+    code.append(&mut commits);
+    *items = code;
+}
+
+fn coverage_score(text: &str, term_stems: &[HashSet<String>]) -> u32 {
+    let mut hit = HashSet::new();
+    for line in text.lines() {
+        let stems = stem_set_of_words(&words_in(line));
+        for (i, stems_of_term) in term_stems.iter().enumerate() {
+            if stems_of_term.iter().any(|s| stems.contains(s)) {
+                hit.insert(i);
+            }
+        }
+    }
+    hit.len() as u32
+}
+
+fn is_pinned_code(root: &Path, path: &str) -> bool {
+    if path.starts_with("git://") || is_manifest_or_doc(path) || is_test_or_fixture(path) {
+        return false;
+    }
+    if generated_by_name(path) || generated_by_header(root, path) {
+        return false;
+    }
+    let name = file_name(path).to_ascii_lowercase();
+    !name.ends_with(".yml")
+        && !name.ends_with(".yaml")
+        && !name.ends_with(".json")
+        && !name.ends_with(".toml")
+        && !name.ends_with(".ini")
+        && !name.ends_with(".lock")
+}
+
+/// How many files may contribute a pinned span. One file's early span can tie
+/// on coverage and block a later file that states the mechanism.
+const PIN_FILES: usize = 3;
+
+/// Move the best short code span from each of a few files to the front of the
+/// non-exact items, so a budget trim cannot drop the explanation.
+fn pin_best_coverage(items: &mut Vec<ContextItem>, root: &Path, query: &str, plan: &QueryPlan) {
+    let terms = coverage_terms(plan);
+    if terms.is_empty() || items.len() < 2 {
+        return;
+    }
+    let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+    let exact_end = items
+        .iter()
+        .position(|item| !item.why.iter().any(|w| w == "exact_symbol"))
+        .unwrap_or(items.len());
+    if exact_end >= items.len() {
+        return;
+    }
+    // A question that names a test, or asks about tests, already ranked that
+    // file first. Leave it there.
+    let head = &items[exact_end];
+    if is_test_or_fixture(&head.path) {
+        let stem = file_stem(&head.path);
+        let named = query
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| !is_stopword(w) && w.eq_ignore_ascii_case(stem));
+        if named || query_mentions_tests(query) {
+            return;
+        }
+    }
+    // index, score, length, path. Ties keep the shorter span so a long route
+    // cannot sit in front of the class body and be the last thing the budget holds.
+    let mut best_by_path: Vec<(usize, u32, u32, String)> = Vec::new();
+    for (i, item) in items.iter().enumerate().skip(exact_end) {
+        if !is_pinned_code(root, &item.path)
+            || item.end_line.saturating_sub(item.start_line) >= EXCERPT_MAX_LINES
+        {
+            continue;
+        }
+        let score = coverage_score(&item.text, &term_stems);
+        if score < 2 {
+            continue;
+        }
+        let len = item.end_line.saturating_sub(item.start_line);
+        if let Some(existing) = best_by_path
+            .iter_mut()
+            .find(|(_, _, _, path)| path == &item.path)
+        {
+            let better = score > existing.1 || (score == existing.1 && len < existing.2);
+            if better {
+                existing.0 = i;
+                existing.1 = score;
+                existing.2 = len;
+            }
+        } else {
+            best_by_path.push((i, score, len, item.path.clone()));
+        }
+    }
+    if best_by_path.is_empty() {
+        return;
+    }
+    best_by_path.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
+    best_by_path.truncate(PIN_FILES);
+    let picks: Vec<usize> = best_by_path.into_iter().map(|(i, _, _, _)| i).collect();
+    if picks.iter().enumerate().all(|(n, i)| *i == exact_end + n) {
+        return;
+    }
+    let mut remove_order = picks.clone();
+    remove_order.sort_unstable_by(|a, b| b.cmp(a));
+    let mut taken: Vec<(usize, ContextItem)> = Vec::new();
+    for idx in remove_order {
+        taken.push((idx, items.remove(idx)));
+    }
+    for (offset, original) in picks.iter().enumerate() {
+        let pos = taken
+            .iter()
+            .position(|(i, _)| i == original)
+            .expect("picked");
+        let (_, item) = taken.remove(pos);
+        items.insert(exact_end + offset, item);
+    }
+}
+
+/// Drop lowest-ranked items from the end until the rendered output fits the
+/// budget, then record the rendered size as used_tokens. A symbol that cannot
+/// fit whole is trimmed to its signature, matching method signatures, matching
+/// code lines, and a short docstring. Extra docstring text is kept only when
+/// none of those lines match. The trimmed form is dropped when it still does
+/// not fit.
+fn fit_output_budget(
+    pkg: &mut ContextPackage,
+    budget_tokens: u32,
+    format: crate::render::OutputFormat,
+    neighbors: &[NeighborHit],
+    terms: &[String],
+) {
+    let set_git_included = |pkg: &mut ContextPackage| {
+        pkg.stats.git.included = pkg
+            .items
+            .iter()
+            .filter(|i| i.kind.as_deref() == Some("commit"))
+            .count() as u32;
+    };
+    set_git_included(pkg);
+    set_used_tokens(pkg, format);
+    let mut phase = vec![0u8; pkg.items.len()];
+    while pkg.used_tokens > budget_tokens && !pkg.items.is_empty() {
+        if trim_oversized_symbol(pkg, &mut phase, terms, |item| {
+            crate::render::estimate_tokens(&item.text) + 80 > budget_tokens
+        }) {
+            set_git_included(pkg);
+            set_used_tokens(pkg, format);
+            continue;
+        }
+        let removed = pkg.items.pop().expect("non-empty");
+        phase.pop();
+        if removed.why.iter().any(|w| w == "palace") {
+            if let Some(p) = pkg.stats.palace.as_mut() {
+                p.included = p.included.saturating_sub(1);
+                p.dropped_for_budget += 1;
+            }
+        }
+        pkg.stats.dropped_for_budget += 1;
+        pkg.edges = package_edges(&pkg.items, neighbors);
+        pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
+        // git.included is rendered in JSON, so update it before measuring.
+        set_git_included(pkg);
+        set_used_tokens(pkg, format);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -411,6 +821,11 @@ struct SpanCand {
     alias_hits: u32,
     score: f64,
     prequoted: Option<String>,
+    /// 0 = source, 1 = test or fixture, 2 = generated. Lower sorts first.
+    noise: u8,
+    /// Query terms found in this span's own text. Breaks ties toward the span
+    /// that actually mentions the words the question asked about.
+    term_hits: u32,
 }
 
 fn extract_quoted(query: &str) -> (Vec<String>, String) {
@@ -556,6 +971,8 @@ fn fts_spans_for_hit(
             alias_hits: 0,
             score: 0.0,
             prequoted: None,
+            noise: 0,
+            term_hits: 0,
         });
     }
     Ok(out)
@@ -584,6 +1001,27 @@ fn is_ident(token: &str) -> bool {
 
 fn is_stopword(token: &str) -> bool {
     STOPWORDS.iter().any(|w| token.eq_ignore_ascii_case(w))
+}
+
+fn is_common_word(token: &str) -> bool {
+    COMMON_WORDS.iter().any(|w| token.eq_ignore_ascii_case(w))
+}
+
+/// Why and history questions are answered by commits and ADRs as well as code.
+fn is_why_or_history(query: &str) -> bool {
+    query.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "why" | "history" | "historical" | "decision" | "decisions" | "decided" | "rationale"
+        )
+    })
+}
+
+fn is_history_item(item: &ContextItem) -> bool {
+    item.path.starts_with("git://")
+        || item.kind.as_deref() == Some("commit")
+        || item.kind.as_deref() == Some("decision")
+        || crate::extract::markdown::is_adr_path(&item.path)
 }
 
 fn push_unique(out: &mut Vec<String>, item: String) {
@@ -636,6 +1074,9 @@ fn alias_probes(plan: &QueryPlan) -> AliasProbes {
         ("signin", &["auth", "session", "login"]),
         ("websocket", &["socket"]),
         ("websockets", &["socket", "websocket"]),
+        // `get_db` / `init_db` do not contain the word "database".
+        ("database", &["db"]),
+        ("databases", &["db"]),
     ];
     let mut seeds = Vec::new();
     for term in &plan.symbol_terms {
@@ -800,15 +1241,45 @@ fn collect_alias_symbols(
     Ok(out)
 }
 
-fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<Vec<FtsHit>, Error> {
+/// Quote one FTS term as a phrase so punctuation cannot break the query syntax.
+fn fts_phrase(term: &str) -> String {
+    format!("\"{term}\"", term = term.replace('"', ""))
+}
+
+/// Returns the hits in rank order (strict hits first, then OR fallback hits)
+/// and the set of paths that only matched through the OR fallback.
+fn collect_fts(
+    store: &Store,
+    plan: &QueryPlan,
+    reserve_source: bool,
+) -> Result<(Vec<FtsHit>, HashSet<String>), Error> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut or_paths = HashSet::new();
     if !plan.fts_query.is_empty() {
         for h in fts_try(store, &plan.fts_query, CAP_FTS)? {
             if seen.insert(h.path.clone()) {
                 out.push(h);
                 if out.len() >= CAP_FTS {
-                    return Ok(out);
+                    break;
+                }
+            }
+        }
+        let terms: Vec<&str> = plan.fts_query.split_whitespace().collect();
+        if out.len() < OR_FALLBACK_BELOW && out.len() < CAP_FTS && terms.len() >= 2 {
+            let or_q = terms
+                .iter()
+                .map(|t| fts_phrase(t))
+                .collect::<Vec<_>>()
+                .join(" OR ");
+            // bm25 order comes from the store (ORDER BY rank).
+            for h in fts_match(store, &or_q, CAP_FTS)? {
+                if out.len() >= CAP_FTS {
+                    break;
+                }
+                if seen.insert(h.path.clone()) {
+                    or_paths.insert(h.path.clone());
+                    out.push(h);
                 }
             }
         }
@@ -822,12 +1293,75 @@ fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<Vec<FtsHit>, Error> {
             if seen.insert(h.path.clone()) {
                 out.push(h);
                 if out.len() >= CAP_FTS {
-                    return Ok(out);
+                    break;
                 }
             }
         }
     }
-    Ok(out)
+    if reserve_source {
+        reserve_source_hits(store, plan, &mut out, &mut seen)?;
+    }
+    Ok((out, or_paths))
+}
+
+/// Non-doc files kept for a code-behavior question when docs would
+/// otherwise take every FTS slot.
+const SOURCE_RESERVE: usize = 5;
+const WIDE_FTS: usize = CAP_FTS * 3;
+
+fn reserve_source_hits(
+    store: &Store,
+    plan: &QueryPlan,
+    out: &mut Vec<FtsHit>,
+    seen: &mut HashSet<String>,
+) -> Result<(), Error> {
+    if plan.fts_query.is_empty() {
+        return Ok(());
+    }
+    // Tests and fixtures are not the implementation this reserve is holding open.
+    let present = out
+        .iter()
+        .filter(|hit| !is_manifest_or_doc(&hit.path) && !is_test_or_fixture(&hit.path))
+        .count();
+    if present >= SOURCE_RESERVE {
+        return Ok(());
+    }
+    let need = SOURCE_RESERVE - present;
+    let wide = fts_try(store, &plan.fts_query, WIDE_FTS)?;
+    let mut extra = Vec::new();
+    for hit in wide {
+        if seen.contains(&hit.path)
+            || is_manifest_or_doc(&hit.path)
+            || is_test_or_fixture(&hit.path)
+        {
+            continue;
+        }
+        extra.push(hit);
+        if extra.len() >= need {
+            break;
+        }
+    }
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let mut to_free = extra.len();
+    while to_free > 0 && out.len() + to_free > CAP_FTS {
+        let Some(pos) = out.iter().rposition(|hit| is_manifest_or_doc(&hit.path)) else {
+            break;
+        };
+        let removed = out.remove(pos);
+        seen.remove(&removed.path);
+        to_free -= 1;
+    }
+    for hit in extra {
+        if out.len() >= CAP_FTS {
+            break;
+        }
+        if seen.insert(hit.path.clone()) {
+            out.push(hit);
+        }
+    }
+    Ok(())
 }
 
 fn hyphen_underscore_or_query(query: &str) -> Option<String> {
@@ -1146,6 +1680,8 @@ fn collect_commits(
             alias_hits: 0,
             score: 0.0,
             prequoted: Some(prequoted),
+            noise: 0,
+            term_hits: 0,
         });
     }
     Ok((spans, ids, commits_considered))
@@ -1184,6 +1720,8 @@ fn span_from_symbol(h: &SymbolHit, why: BTreeSet<String>) -> SpanCand {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
+        noise: 0,
+        term_hits: 0,
     }
 }
 
@@ -1300,6 +1838,13 @@ fn dedupe_spans(spans: Vec<SpanCand>) -> Vec<SpanCand> {
 }
 
 fn merge_path_spans(mut spans: Vec<SpanCand>) -> Vec<SpanCand> {
+    // `<file>` covers the whole file. Left in beside a real symbol, it swallows that symbol.
+    let has_named = spans
+        .iter()
+        .any(|s| s.symbol.as_deref().is_some_and(|name| name != "<file>"));
+    if has_named {
+        spans.retain(|s| s.symbol.as_deref() != Some("<file>"));
+    }
     let symbols: Vec<SpanCand> = spans
         .iter()
         .filter(|s| s.symbol.is_some())
@@ -1309,9 +1854,12 @@ fn merge_path_spans(mut spans: Vec<SpanCand>) -> Vec<SpanCand> {
         if s.symbol.is_some() || !s.why.contains("fts") {
             return true;
         }
+        // Drop a symbol-less span only when a named span already covers it.
+        // A wider excerpt still has the lines the function does not (the
+        // Argon2 setup above get_password_hash, the dummy-hash constant).
         !symbols
             .iter()
-            .any(|sym| sym.start_line >= s.start_line && sym.end_line <= s.end_line)
+            .any(|sym| sym.start_line <= s.start_line && sym.end_line >= s.end_line)
     });
     spans.sort_by(|a, b| {
         a.start_line
@@ -1338,12 +1886,712 @@ fn merge_path_spans(mut spans: Vec<SpanCand>) -> Vec<SpanCand> {
     out
 }
 
+/// 0: exact symbol match; 1: any strict match; 2: OR-fallback-only text match.
+fn rank_tier(s: &SpanCand) -> u8 {
+    if s.why.contains("exact_symbol") {
+        0
+    } else if s.why.contains("fts_or") && !s.why.contains("path_basename") {
+        // OR-fallback spans also carry `fts` (and may carry `prefix_symbol`),
+        // so only a basename match keeps them out of this tier.
+        2
+    } else {
+        1
+    }
+}
+
+/// Maximum spans one file contributes to a package.
+const MAX_ITEMS_PER_FILE: usize = 3;
+const MAX_PACKAGE_COMMITS: usize = 2;
+const NOISE_SOURCE: u8 = 0;
+const NOISE_DOC: u8 = 1;
+const NOISE_TEST: u8 = 2;
+const NOISE_GENERATED: u8 = 3;
+const EXCERPT_MAX_LINES: u32 = 40;
+const EXCERPT_GAP: u32 = 18;
+/// Lines above a function that may hold the constant the body names.
+const EXCERPT_LOOKBACK: u32 = 12;
+const GENERATED_HEADER_LINES: usize = 5;
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Name patterns: *.gen.*, *.generated.*, *_pb2.py, *_pb2_grpc.py.
+fn generated_by_name(path: &str) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    let parts: Vec<&str> = name.split('.').collect();
+    if parts.len() >= 3
+        && parts[1..parts.len() - 1]
+            .iter()
+            .any(|p| *p == "gen" || *p == "generated")
+    {
+        return true;
+    }
+    name.ends_with("_pb2.py") || name.ends_with("_pb2_grpc.py")
+}
+
+/// Docs and manifests match almost every English question and are not the mechanism.
+fn is_manifest_or_doc(path: &str) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    name.ends_with(".md")
+        || name.ends_with(".rst")
+        || name == "package.json"
+        || name.ends_with(".lock")
+        || name == "bun.lock"
+}
+
+fn generated_by_header(root: &Path, path: &str) -> bool {
+    use std::io::BufRead;
+    let Ok(file) = std::fs::File::open(root.join(path)) else {
+        return false;
+    };
+    std::io::BufReader::new(file)
+        .lines()
+        .take(GENERATED_HEADER_LINES)
+        .map_while(Result::ok)
+        .any(|line| {
+            let l = line.to_ascii_lowercase();
+            l.contains("auto-generated") || l.contains("@generated")
+        })
+}
+
+fn is_test_or_fixture(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let mut comps: Vec<&str> = lower.split('/').collect();
+    let name = comps.pop().unwrap_or("");
+    if comps.iter().any(|c| {
+        matches!(
+            *c,
+            "test"
+                | "tests"
+                | "__tests__"
+                | "spec"
+                | "specs"
+                | "fixture"
+                | "fixtures"
+                | "__fixtures__"
+                | "testdata"
+                | "e2e"
+        )
+    }) {
+        return true;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let dotted: Vec<&str> = name.split('.').collect();
+    stem.starts_with("test_")
+        || stem.ends_with("_test")
+        || stem == "conftest"
+        || (dotted.len() >= 3
+            && dotted[1..dotted.len() - 1]
+                .iter()
+                .any(|p| *p == "spec" || *p == "test"))
+}
+
+fn query_words(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+/// The question asks for documentation, so docs stay ahead of source.
+fn asks_for_docs(query: &str) -> bool {
+    query_words(query).iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "doc"
+                | "docs"
+                | "document"
+                | "documents"
+                | "documentation"
+                | "documented"
+                | "readme"
+                | "changelog"
+        )
+    })
+}
+
+/// A question about how code behaves. "work" is not required.
+/// "how is the widget pipeline invoked?" counts. A docs question does not.
+fn is_code_behavior(query: &str) -> bool {
+    if asks_for_docs(query) {
+        return false;
+    }
+    query_words(query)
+        .iter()
+        .any(|word| matches!(word.as_str(), "how" | "where" | "when"))
+}
+
+fn is_test_word(word: &str) -> bool {
+    matches!(
+        word,
+        "test" | "tests" | "testing" | "spec" | "specs" | "fixture" | "fixtures"
+    )
+}
+
+/// The word after "test" names the test itself (`test file`, `test suite`),
+/// not a source component (`test runner`).
+fn is_test_meta(word: &str) -> bool {
+    matches!(
+        word,
+        "case"
+            | "cases"
+            | "suite"
+            | "suites"
+            | "file"
+            | "files"
+            | "function"
+            | "functions"
+            | "method"
+            | "methods"
+            | "code"
+            | "module"
+            | "modules"
+            | "class"
+            | "classes"
+            | "coverage"
+            | "data"
+    )
+}
+
+fn query_mentions_tests(query: &str) -> bool {
+    let words = query_words(query);
+    words.iter().enumerate().any(|(i, word)| {
+        if !is_test_word(word) {
+            return false;
+        }
+        // "tests" / "specs" / "fixtures" ask for the suite.
+        if matches!(word.as_str(), "tests" | "specs" | "fixtures") {
+            return true;
+        }
+        // "test runner" modifies a source component, so test files stay down-ranked.
+        match words.get(i + 1).map(String::as_str) {
+            Some(next) if !is_stopword(next) && !is_test_word(next) && !is_test_meta(next) => false,
+            _ => true,
+        }
+    })
+}
+
+/// True when the query names this file (path or file stem) or one of its symbols.
+fn query_names_file_or_symbol(span: &SpanCand, query: &str, plan: &QueryPlan) -> bool {
+    let lower = query.to_ascii_lowercase();
+    let path = span.path.to_ascii_lowercase();
+    if lower.contains(&path) {
+        return true;
+    }
+    let stem = file_stem(&span.path).to_ascii_lowercase();
+    let words: Vec<String> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .map(|w| w.trim_matches('.'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    if stem.len() >= 3
+        && words.iter().any(|w| {
+            !is_stopword(w) && (*w == stem || *w == file_name(&path) || file_stem(w) == stem)
+        })
+    {
+        return true;
+    }
+    if plan
+        .path_hints
+        .iter()
+        .any(|h| path.contains(&h.to_ascii_lowercase()))
+    {
+        return true;
+    }
+    if let Some(sym) = &span.symbol {
+        let sym = sym.to_ascii_lowercase();
+        if sym.len() >= 3 && words.iter().any(|w| *w == sym) {
+            return true;
+        }
+    }
+    false
+}
+
+fn classify_noise(spans: &mut [SpanCand], root: &Path, query: &str) {
+    let plan = plan_query(query);
+    let mentions_tests = query_mentions_tests(query);
+    let history = is_why_or_history(query);
+    let doc_question = asks_for_docs(query);
+    let mut generated_cache: HashMap<String, bool> = HashMap::new();
+    for s in spans.iter_mut() {
+        if s.path.starts_with("git://") {
+            s.noise = NOISE_SOURCE;
+            continue;
+        }
+        if history
+            && (s.kind.as_deref() == Some("decision")
+                || crate::extract::markdown::is_adr_path(&s.path))
+        {
+            s.noise = NOISE_SOURCE;
+            continue;
+        }
+        let generated = *generated_cache
+            .entry(s.path.clone())
+            .or_insert_with(|| generated_by_name(&s.path) || generated_by_header(root, &s.path));
+        let named = query_names_file_or_symbol(s, query, &plan);
+        s.noise = if generated {
+            // Generated files rank last unless the query names the file or symbol.
+            if named {
+                NOISE_SOURCE
+            } else {
+                NOISE_GENERATED
+            }
+        } else if is_manifest_or_doc(&s.path) {
+            // A docs question ranks the docs with source. Other docs stay behind
+            // unless the query names that file.
+            if doc_question || named {
+                NOISE_SOURCE
+            } else {
+                NOISE_DOC
+            }
+        } else if doc_question && !is_test_or_fixture(&s.path) {
+            NOISE_DOC
+        } else if is_test_or_fixture(&s.path) && !mentions_tests && !named {
+            NOISE_TEST
+        } else {
+            NOISE_SOURCE
+        };
+    }
+}
+
+/// Drop overflow spans for files that already contribute MAX_ITEMS_PER_FILE spans.
+fn cap_per_file(overflow: Vec<SpanCand>, kept: &[SpanCand]) -> Vec<SpanCand> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for s in kept {
+        *counts.entry(s.path.clone()).or_insert(0) += 1;
+    }
+    overflow
+        .into_iter()
+        .filter(|s| {
+            let n = counts.entry(s.path.clone()).or_insert(0);
+            if *n < MAX_ITEMS_PER_FILE {
+                *n += 1;
+                true
+            } else {
+                false
+            }
+        })
+        .collect()
+}
+
 fn cmp_score_desc(a: &SpanCand, b: &SpanCand) -> std::cmp::Ordering {
-    b.score
-        .partial_cmp(&a.score)
-        .unwrap_or(std::cmp::Ordering::Equal)
+    a.noise
+        .cmp(&b.noise)
+        .then_with(|| rank_tier(a).cmp(&rank_tier(b)))
+        .then_with(|| {
+            let sb = b.score + f64::from(b.term_hits) * 3.0;
+            let sa = a.score + f64::from(a.term_hits) * 3.0;
+            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
+        })
         .then_with(|| a.path.cmp(&b.path))
         .then_with(|| a.start_line.cmp(&b.start_line))
+}
+
+/// Terms long enough to be a mechanism word. "hash" is 4 letters and is the
+/// whole question for password hashing. Instruction words of that length are
+/// stopwords, so they never become terms.
+fn coverage_terms(plan: &QueryPlan) -> Vec<String> {
+    let mut terms = Vec::new();
+    let fts_words: Vec<&str> = plan.fts_query.split_whitespace().collect();
+    for raw in plan
+        .symbol_terms
+        .iter()
+        .map(String::as_str)
+        .chain(fts_words)
+    {
+        let token = raw.to_ascii_lowercase();
+        if token.len() >= 4 && !is_stopword(&token) {
+            push_unique(&mut terms, token);
+        }
+    }
+    terms
+}
+
+fn words_in(text: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            push_word(&mut set, &cur);
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        push_word(&mut set, &cur);
+    }
+    set
+}
+
+fn push_word(set: &mut HashSet<String>, word: &str) {
+    if word.len() >= 4 {
+        set.insert(word.to_string());
+    }
+    for part in word.split('_') {
+        if part.len() >= 4 {
+            set.insert(part.to_string());
+        }
+    }
+}
+
+fn line_slice(text: &str, start: u32, end: u32) -> String {
+    let start = start.max(1) as usize;
+    let end = (end.max(start as u32) as usize).max(start);
+    text.lines()
+        .skip(start - 1)
+        .take(end - start + 1)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn span_words(
+    span: &SpanCand,
+    files: &mut HashMap<String, String>,
+    root: &Path,
+) -> HashSet<String> {
+    if span.path.starts_with("git://") {
+        return words_in(span.prequoted.as_deref().unwrap_or(""));
+    }
+    if !files.contains_key(&span.path) {
+        let text = std::fs::read_to_string(root.join(&span.path)).unwrap_or_default();
+        files.insert(span.path.clone(), text);
+    }
+    let mut words = words_in(&line_slice(
+        &files[&span.path],
+        span.start_line,
+        span.end_line,
+    ));
+    if let Some(name) = &span.symbol {
+        words.extend(words_in(name));
+    }
+    words
+}
+
+fn annotate_coverage(spans: &mut [SpanCand], root: &Path, plan: &QueryPlan) {
+    let terms = coverage_terms(plan);
+    if terms.is_empty() || spans.is_empty() {
+        return;
+    }
+    let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+    let mut files = HashMap::new();
+    for span in spans.iter_mut() {
+        let words = span_words(span, &mut files, root);
+        let stems = stem_set_of_words(&words);
+        span.term_hits = term_stems
+            .iter()
+            .filter(|stems_of_term| stems_of_term.iter().any(|s| stems.contains(s)))
+            .count() as u32;
+        // Common words are not required matches. A span that also contains
+        // them sorts a little higher, and cannot pass a span with one more
+        // real term (those are worth 3 in the sort key).
+        if !plan.common_terms.is_empty() {
+            let body = if span.path.starts_with("git://") {
+                span.prequoted.clone().unwrap_or_default()
+            } else {
+                line_slice(
+                    files.get(&span.path).map(String::as_str).unwrap_or(""),
+                    span.start_line,
+                    span.end_line,
+                )
+            };
+            let raw = match &span.symbol {
+                Some(name) => raw_tokens(&format!("{body}\n{name}")),
+                None => raw_tokens(&body),
+            };
+            let hits = plan
+                .common_terms
+                .iter()
+                .filter(|term| raw_has_term(&raw, term))
+                .count();
+            span.score += 0.2 * hits as f64;
+        }
+    }
+}
+
+fn raw_tokens(text: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            set.insert(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        set.insert(cur);
+    }
+    set
+}
+
+/// `users` matches `user`, and `user` matches `users`.
+fn raw_has_term(words: &HashSet<String>, term: &str) -> bool {
+    let term = term.to_ascii_lowercase();
+    if words.contains(&term) {
+        return true;
+    }
+    let stem = term
+        .strip_suffix('s')
+        .filter(|stem| stem.len() >= 3 && !term.ends_with("ss"))
+        .unwrap_or(term.as_str());
+    words.iter().any(|word| {
+        word == stem
+            || (word.len() == stem.len() + 1 && word.starts_with(stem) && word.ends_with('s'))
+    })
+}
+
+/// Inflections of one word: the word itself, a trailing plural, and -ed/-ing.
+fn stem_set(word: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let w = word.to_ascii_lowercase();
+    let mut push = |s: String| {
+        if s.len() >= 4 {
+            out.insert(s);
+        }
+    };
+    push(w.clone());
+    if w.len() >= 5 && w.ends_with('s') && !w.ends_with("ss") {
+        push(w[..w.len() - 1].to_string());
+    }
+    if w.len() >= 5 && w.ends_with("ed") {
+        let base = &w[..w.len() - 2];
+        push(base.to_string());
+        push(format!("{base}e"));
+    }
+    if w.len() >= 6 && w.ends_with("ing") {
+        let base = &w[..w.len() - 3];
+        push(base.to_string());
+        push(format!("{base}e"));
+    }
+    out
+}
+
+fn stem_set_of_words(words: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for word in words {
+        out.extend(stem_set(word));
+    }
+    out
+}
+
+fn line_term_score(line: &str, term_stems: &[HashSet<String>]) -> u32 {
+    let words = words_in(line);
+    if words.is_empty() {
+        return 0;
+    }
+    let stems = stem_set_of_words(&words);
+    term_stems
+        .iter()
+        .filter(|stems_of_term| stems_of_term.iter().any(|s| stems.contains(s)))
+        .count() as u32
+}
+
+fn is_excerpt_symbol(h: &SymbolHit) -> bool {
+    h.name != "<file>"
+        && !matches!(
+            h.kind,
+            SymbolKind::Heading | SymbolKind::Selector | SymbolKind::Module
+        )
+}
+
+/// Smallest real symbol that contains `best_line`, extended up to
+/// `EXCERPT_LOOKBACK` lines so a module-level constant just above the
+/// function stays in the span. `DUMMY_HASH` sits above `authenticate`.
+fn symbol_holding_line(
+    symbols: &[SymbolHit],
+    scores: &[u32],
+    best_line: u32,
+) -> Option<(u32, u32, String, String)> {
+    let holder = symbols
+        .iter()
+        .filter(|h| {
+            is_excerpt_symbol(h)
+                && h.start_line <= best_line
+                && h.end_line >= best_line
+                && h.end_line.saturating_sub(h.start_line) <= 60
+        })
+        .min_by_key(|h| h.end_line.saturating_sub(h.start_line))?;
+    let floor = holder.start_line.saturating_sub(EXCERPT_LOOKBACK).max(1);
+    let mut start = holder.start_line;
+    for line_no in floor..holder.start_line {
+        let idx = (line_no as usize).saturating_sub(1);
+        if scores.get(idx).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let inside_other = symbols.iter().any(|o| {
+            is_excerpt_symbol(o)
+                && (o.start_line != holder.start_line || o.name != holder.name)
+                && o.end_line < holder.start_line
+                && o.start_line <= line_no
+                && o.end_line >= line_no
+        });
+        if !inside_other {
+            start = line_no;
+            break;
+        }
+    }
+    Some((
+        start,
+        holder.end_line.max(holder.start_line),
+        holder.name.clone(),
+        holder.kind.as_str().to_string(),
+    ))
+}
+
+fn blank_span(
+    path: &str,
+    start: u32,
+    end: u32,
+    symbol: Option<String>,
+    kind: Option<String>,
+) -> SpanCand {
+    SpanCand {
+        path: path.to_string(),
+        start_line: start,
+        end_line: end,
+        symbol,
+        kind,
+        why: BTreeSet::new(),
+        fts_norm: 0.0,
+        neighbor_high: false,
+        neighbor_low: false,
+        alias_hits: 0,
+        score: 0.0,
+        prequoted: None,
+        noise: 0,
+        term_hits: 0,
+    }
+}
+
+/// The lines in a file that actually contain the question's words, snapped to
+/// the function that holds them when that function is small. Name matching
+/// misses `authenticate` when the question says "password hash".
+fn excerpt_span(
+    root: &Path,
+    store: &Store,
+    path: &str,
+    terms: &[String],
+) -> Result<Vec<SpanCand>, Error> {
+    if terms.is_empty() || path.starts_with("git://") {
+        return Ok(Vec::new());
+    }
+    let text = match std::fs::read_to_string(root.join(path)) {
+        Ok(text) => text,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scores: Vec<u32> = lines
+        .iter()
+        .map(|line| line_term_score(line, &term_stems))
+        .collect();
+    let Some((best_idx, best_score)) = scores
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, score)| (*score, std::cmp::Reverse(*i)))
+    else {
+        return Ok(Vec::new());
+    };
+    if *best_score == 0 {
+        return Ok(Vec::new());
+    }
+    let symbols = store.lookup_symbols_in_path(path, CAP_SYMBOLS)?;
+    let best_line = (best_idx as u32) + 1;
+    // A wide window swallows every helper that shares one word. Keep the
+    // function that holds the best line, plus a constant sitting just above it.
+    if let Some((start, end, symbol_name, kind)) = symbol_holding_line(&symbols, &scores, best_line)
+    {
+        return Ok(vec![blank_span(
+            path,
+            start,
+            end,
+            Some(symbol_name),
+            Some(kind),
+        )]);
+    }
+    let mut out = Vec::new();
+    // An import can tie the function that actually uses the words
+    // (`from security import verify_password` vs `authenticate`). Quote the
+    // function too. The import stays in the window below so a module-level
+    // setup such as Argon2 is not replaced by the two-line wrapper.
+    if let Some(idx) = scores.iter().enumerate().find_map(|(i, score)| {
+        if *score != *best_score || i == best_idx {
+            return None;
+        }
+        let line_no = (i as u32) + 1;
+        symbol_holding_line(&symbols, &scores, line_no).map(|_| i)
+    }) {
+        if let Some((start, end, symbol_name, kind)) =
+            symbol_holding_line(&symbols, &scores, (idx as u32) + 1)
+        {
+            out.push(blank_span(path, start, end, Some(symbol_name), Some(kind)));
+        }
+    }
+    let mut lo = best_idx;
+    let mut hi = best_idx;
+    loop {
+        let mut grew = false;
+        for (i, score) in scores.iter().enumerate() {
+            if *score == 0 {
+                continue;
+            }
+            let near = i + EXCERPT_GAP as usize >= lo && i <= hi + EXCERPT_GAP as usize;
+            if !near {
+                continue;
+            }
+            if i < lo {
+                lo = i;
+                grew = true;
+            }
+            if i > hi {
+                hi = i;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    if hi - lo + 1 > EXCERPT_MAX_LINES as usize {
+        let half = (EXCERPT_MAX_LINES as usize) / 2;
+        lo = best_idx.saturating_sub(half);
+        hi = (lo + EXCERPT_MAX_LINES as usize - 1).min(lines.len() - 1);
+        lo = hi.saturating_sub(EXCERPT_MAX_LINES as usize - 1);
+    }
+    let start = (lo as u32) + 1;
+    let end = (hi as u32) + 1;
+    let symbol = symbols
+        .iter()
+        .filter(|h| {
+            h.name != "<file>"
+                && !matches!(
+                    h.kind,
+                    SymbolKind::Heading | SymbolKind::Selector | SymbolKind::Module
+                )
+                && h.start_line <= start
+                && h.end_line >= end
+                && h.end_line.saturating_sub(h.start_line) <= 60
+        })
+        .min_by_key(|h| h.end_line.saturating_sub(h.start_line));
+    let (start, end, symbol_name, kind) = if let Some(h) = symbol {
+        (
+            h.start_line,
+            h.end_line.max(h.start_line),
+            Some(h.name.clone()),
+            Some(h.kind.as_str().to_string()),
+        )
+    } else {
+        (start, end, None, None)
+    };
+    out.push(blank_span(path, start, end, symbol_name, kind));
+    Ok(out)
 }
 
 fn fill_items(
@@ -1469,13 +2717,14 @@ fn attach_palace(
     budget_tokens: u32,
     opts: &GetContextOpts,
     neighbors: &[NeighborHit],
+    terms: &[String],
 ) {
     let env = std::env::var("ENGRAM_PALACE").ok();
     let cfg = read_config_text(root);
     if !resolve_opt_in(opts.include_palace, env.as_deref(), cfg.as_deref()) {
         return;
     }
-    let remaining = budget_tokens.saturating_sub(pkg.used_tokens);
+    let remaining = budget_tokens.saturating_sub(output_tokens(pkg, opts.format));
     if remaining < PALACE_MIN_REMAINING {
         pkg.stats.palace = Some(palace_stats("ok"));
         return;
@@ -1529,7 +2778,6 @@ fn attach_palace(
             let mut dropped_for_budget = 0u32;
             for d in passed {
                 let text = truncate_drawer_text(&d.text);
-                let cost = token_cost(&text);
                 let item = ContextItem {
                     path: format!("palace://{}/{}", d.wing, d.room),
                     start_line: 1,
@@ -1539,11 +2787,12 @@ fn attach_palace(
                     text,
                     why: vec!["palace".into()],
                 };
-                if pkg.used_tokens + cost > budget_tokens {
+                pkg.items.push(item);
+                if output_tokens(pkg, opts.format) > budget_tokens {
+                    pkg.items.pop();
                     dropped_for_budget += 1;
                     break;
                 }
-                pkg.items.push(item);
                 let over_json = serde_json::to_vec(pkg)
                     .map(|bytes| bytes.len() > MAX_JSON_BYTES)
                     .unwrap_or(true);
@@ -1552,7 +2801,6 @@ fn attach_palace(
                     dropped_for_budget += 1;
                     break;
                 }
-                pkg.used_tokens += cost;
                 included += 1;
             }
             pkg.stats.palace = Some(PalaceStats {
@@ -1561,7 +2809,7 @@ fn attach_palace(
                 included,
                 dropped_for_budget,
             });
-            enforce_json_cap(pkg, neighbors);
+            enforce_json_cap(pkg, neighbors, terms);
             if let Some(p) = pkg.stats.palace.as_mut() {
                 let kept = pkg
                     .items
@@ -1608,7 +2856,8 @@ fn stale_index_flag(stale_omitted: u32, items_len: usize) -> bool {
     stale_omitted * 2 > (items_len as u32 + stale_omitted)
 }
 
-fn enforce_json_cap(pkg: &mut ContextPackage, neighbors: &[NeighborHit]) {
+fn enforce_json_cap(pkg: &mut ContextPackage, neighbors: &[NeighborHit], terms: &[String]) {
+    let mut phase = vec![0u8; pkg.items.len()];
     loop {
         let Ok(bytes) = serde_json::to_vec(pkg) else {
             break;
@@ -1616,15 +2865,237 @@ fn enforce_json_cap(pkg: &mut ContextPackage, neighbors: &[NeighborHit]) {
         if bytes.len() <= MAX_JSON_BYTES {
             break;
         }
+        if trim_oversized_symbol(pkg, &mut phase, terms, |item| {
+            item.text.len() + 4_096 > MAX_JSON_BYTES
+        }) {
+            pkg.used_tokens = pkg.items.iter().map(|i| token_cost(&i.text)).sum();
+            pkg.edges = package_edges(&pkg.items, neighbors);
+            pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
+            continue;
+        }
         if pkg.items.pop().is_none() {
             pkg.stats.truncated = true;
             break;
         }
+        phase.pop();
         pkg.stats.truncated = true;
         pkg.used_tokens = pkg.items.iter().map(|i| token_cost(&i.text)).sum();
         pkg.edges = package_edges(&pkg.items, neighbors);
         pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
     }
+}
+
+struct TrimmedExcerpt {
+    text: String,
+    end_line: u32,
+}
+
+fn symbol_text_can_trim(item: &ContextItem) -> bool {
+    item.symbol.is_some()
+        && !item.path.starts_with("git://")
+        && !matches!(item.kind.as_deref(), Some("palace" | "commit"))
+        && item.text.lines().nth(1).is_some()
+}
+
+/// `phase` 0 keeps the signature, matching method signatures, and matching
+/// code lines ahead of extra docstring text.
+/// `phase` 1 keeps the signature only. Returns true when the text shrinks.
+fn trim_oversized_symbol(
+    pkg: &mut ContextPackage,
+    phase: &mut Vec<u8>,
+    terms: &[String],
+    exceeds: impl Fn(&ContextItem) -> bool,
+) -> bool {
+    let Some(i) = (0..pkg.items.len()).rev().find(|&i| {
+        phase.get(i).copied().unwrap_or(2) < 2
+            && exceeds(&pkg.items[i])
+            && symbol_text_can_trim(&pkg.items[i])
+    }) else {
+        return false;
+    };
+    let trimmed = if phase[i] == 0 {
+        trim_symbol_excerpt(&pkg.items[i], terms, 8)
+    } else {
+        signature_only(&pkg.items[i])
+    };
+    phase[i] = phase[i].saturating_add(1);
+    if trimmed.text.len() >= pkg.items[i].text.len() {
+        // This phase did not shrink. Try the next one immediately.
+        return trim_oversized_symbol(pkg, phase, terms, exceeds);
+    }
+    pkg.items[i].text = trimmed.text;
+    pkg.items[i].end_line = trimmed.end_line;
+    pkg.stats.truncated = true;
+    true
+}
+
+fn is_method_signature_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let t = t.strip_prefix("async ").unwrap_or(t).trim_start();
+    let t = t.strip_prefix("pub ").unwrap_or(t).trim_start();
+    let t = t.strip_prefix("async ").unwrap_or(t).trim_start();
+    t.starts_with("def ")
+        || t.starts_with("fn ")
+        || t.starts_with("func ")
+        || t.starts_with("function ")
+}
+
+fn signature_only(item: &ContextItem) -> TrimmedExcerpt {
+    let line = item
+        .text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    TrimmedExcerpt {
+        text: format!("{line}\n"),
+        end_line: item.start_line,
+    }
+}
+
+fn trim_symbol_excerpt(
+    item: &ContextItem,
+    terms: &[String],
+    relevant_limit: usize,
+) -> TrimmedExcerpt {
+    let lines: Vec<&str> = item.text.lines().collect();
+    if lines.is_empty() {
+        return TrimmedExcerpt {
+            text: item.text.clone(),
+            end_line: item.end_line,
+        };
+    }
+    let sig = lines
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .unwrap_or(0);
+    let mut keep: BTreeSet<usize> = BTreeSet::new();
+    keep.insert(sig);
+    let doc = docstring_range(&lines, sig);
+    // The first docstring line is the summary. The rest is extra text.
+    if let Some((lo, _)) = doc {
+        keep.insert(lo);
+    }
+    let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+    let exact_class =
+        item.kind.as_deref() == Some("class") && item.why.iter().any(|w| w == "exact_symbol");
+    let mut methods: Vec<(u32, usize)> = Vec::new();
+    let mut code: Vec<(u32, usize)> = Vec::new();
+    let mut extra_doc: Vec<(u32, usize)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if keep.contains(&i) {
+            continue;
+        }
+        let in_doc = doc.is_some_and(|(lo, hi)| i >= lo && i <= hi);
+        let method = is_method_signature_line(line);
+        let score = line_term_score(line, &term_stems);
+        // An exact class-name query asks for that class. Its method signatures
+        // are the definition, even when the method name is not the class name.
+        if exact_class && method && !in_doc {
+            methods.push((score.max(1), i));
+            continue;
+        }
+        if score == 0 {
+            continue;
+        }
+        if in_doc {
+            extra_doc.push((score, i));
+        } else if method {
+            methods.push((score, i));
+        } else {
+            code.push((score, i));
+        }
+    }
+    let by_score = |a: &(u32, usize), b: &(u32, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+    methods.sort_by(by_score);
+    code.sort_by(by_score);
+    extra_doc.sort_by(by_score);
+    for (_, i) in &methods {
+        keep.insert(*i);
+    }
+    if relevant_limit > 0 {
+        code.truncate(relevant_limit);
+        for (_, i) in &code {
+            keep.insert(*i);
+        }
+    }
+    // Extra docstring text fills slots only when no method or code line matched.
+    if methods.is_empty() && code.is_empty() && relevant_limit > 0 {
+        extra_doc.truncate(relevant_limit);
+        for (_, i) in &extra_doc {
+            keep.insert(*i);
+        }
+    }
+    let mut text = String::new();
+    let mut prev: Option<usize> = None;
+    let mut last = sig;
+    for i in &keep {
+        if prev.is_some_and(|p| *i > p + 1) {
+            text.push_str("...\n");
+        }
+        text.push_str(lines[*i]);
+        text.push('\n');
+        prev = Some(*i);
+        last = *i;
+    }
+    TrimmedExcerpt {
+        text,
+        end_line: item.start_line.saturating_add(last as u32),
+    }
+}
+
+/// How far to scan for a closing triple quote. Past this, the quote is treated
+/// as unclosed so the body underneath is still eligible to keep.
+const DOCSTRING_SEARCH: usize = 120;
+
+/// Docstring or leading comment immediately under the signature.
+/// Indexes are into `lines`.
+fn docstring_range(lines: &[&str], sig: usize) -> Option<(usize, usize)> {
+    let mut i = sig + 1;
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1;
+    }
+    if i >= lines.len() {
+        return None;
+    }
+    let trimmed = lines[i].trim();
+    if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+        let quote = &trimmed[..3];
+        if trimmed[3..].contains(quote) {
+            return Some((i, i));
+        }
+        let start = i;
+        let mut j = i + 1;
+        // A class docstring can run past 30 lines. Stop at the closer when it
+        // is there. An unclosed quote must not swallow the methods below it.
+        while j < lines.len() && j <= start + DOCSTRING_SEARCH {
+            if lines[j].contains(quote) {
+                return Some((start, j));
+            }
+            j += 1;
+        }
+        return Some((start, (start + 12).min(lines.len() - 1)));
+    }
+    let comment = trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("///");
+    if !comment {
+        return None;
+    }
+    let start = i;
+    while i + 1 < lines.len() && i < start + 30 {
+        let next = lines[i + 1].trim();
+        if next.starts_with('#')
+            || next.starts_with("//")
+            || next.starts_with('*')
+            || next.starts_with("/*")
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some((start, i))
 }
 
 fn collect_symbols_tagged(
@@ -1669,6 +3140,74 @@ fn plan_extracts_quotes_camel_paths() {
     assert!(p.symbol_terms.iter().any(|t| t == "createSession"));
     assert!(p.symbol_terms.iter().any(|t| t == "LoginBanner"));
     assert!(p.path_hints.iter().any(|h| h.contains("src/auth")));
+}
+
+#[test]
+fn common_words_stay_in_the_plan_and_the_query_is_never_empty() {
+    let user = plan_query("user");
+    assert!(
+        user.fts_query.eq_ignore_ascii_case("user"),
+        "a one-word query must survive filtering: {user:?}"
+    );
+    assert!(
+        user.common_terms.is_empty(),
+        "the only word is the query, not a down-weighted extra: {user:?}"
+    );
+
+    let users = plan_query("how do I get all users?");
+    assert!(
+        users.fts_query.to_ascii_lowercase().contains("users"),
+        "users must not be filtered away: {users:?}"
+    );
+    assert!(
+        !users.symbol_terms.is_empty() || !users.fts_query.trim().is_empty(),
+        "query became empty: {users:?}"
+    );
+
+    let model = plan_query("Where is the User model?");
+    assert!(
+        model.symbol_terms.iter().any(|term| term == "User"),
+        "User is an identifier, not an instruction: {model:?}"
+    );
+    assert!(
+        model.fts_query.to_ascii_lowercase().contains("model"),
+        "model stays a search term: {model:?}"
+    );
+
+    let named = plan_query(
+        "How are user passwords hashed? Name the file and the algorithm used for new passwords.",
+    );
+    assert!(
+        !named
+            .symbol_terms
+            .iter()
+            .any(|term| term.eq_ignore_ascii_case("name")),
+        "sentence-initial Name is not a symbol: {named:?}"
+    );
+    assert!(
+        !named.fts_query.split_whitespace().any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "name" | "file" | "new" | "user"
+            )
+        }),
+        "common words are not required AND terms: {named:?}"
+    );
+    assert!(
+        named
+            .common_terms
+            .iter()
+            .any(|term| term.eq_ignore_ascii_case("user")),
+        "user is down-weighted, not deleted: {named:?}"
+    );
+
+    for query in ["how", "the", "where is"] {
+        let plan = plan_query(query);
+        assert!(
+            !plan.symbol_terms.is_empty() || !plan.fts_query.trim().is_empty(),
+            "{query:?} became empty: {plan:?}"
+        );
+    }
 }
 
 #[test]
@@ -1718,6 +3257,8 @@ fn rescore_path_basename_beats_fts_only() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
+        noise: 0,
+        term_hits: 0,
     };
     let mut ui = SpanCand {
         path: "RemoveTagsDialog.tsx".into(),
@@ -1736,6 +3277,8 @@ fn rescore_path_basename_beats_fts_only() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
+        noise: 0,
+        term_hits: 0,
     };
     let hints: Vec<String> = vec![];
     let top = HashSet::new();
@@ -1766,6 +3309,8 @@ fn span_matches_query_uses_stem_or_symbol() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
+        noise: 0,
+        term_hits: 0,
     };
     let tokens = vec!["trash".into()];
     assert!(!span_matches_query(&span, &tokens));

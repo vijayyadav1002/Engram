@@ -124,8 +124,12 @@ engram get-context "where is authentication handled?"
 That prints a budgeted digest of quoted source. JSON:
 
 ```bash
-engram get-context "where is authentication handled?" --json --budget 3000
+engram get-context "where is authentication handled?" --json --budget 2000
 ```
+
+**Budget.** `--budget N` (and MCP budget_tokens) limits the output actually returned, counted as estimated tokens (characters / 4, rounded up). The count includes paths, headers, metadata, stats, palace items, and the stale-index warning when it is shown. Each output format is measured as it is sent: the CLI digest, CLI `--json`, MCP compact text, or MCP JSON. `used_tokens` is that estimated size. Lowest-ranked items are dropped until the output fits. The default is 2000. A separate hard cap of 16,384 bytes still applies to the package JSON.
+
+**MCP output.** MCP `get_context` returns compact text by default: a query line, then for each item a path:start-end symbol line followed by its source. Pass `"format": "json"` to get the full package JSON instead. CLI `--json` is unchanged.
 
 To also attach up to three [MemPalace](https://github.com/MemPalace/mempalace) drawers in the same package (off by default; requires `palace_wing` and cosine ≥ 0.6 — see below):
 
@@ -225,7 +229,7 @@ Then in the agent: “Why do we use WebSockets?” — it should hit `get_contex
 |---|---|
 | `engram init` | Create `.engram/`, ignore files. Optional `--harness`, `--skill`, `--write-agents` |
 | `engram index` | Incremental index. `--force` rebuilds |
-| `engram get-context "…"` | Compile an extractive package. `--json`, `--budget N` (default 3000), `--palace` (attach MemPalace drawers) |
+| `engram get-context "…"` | Compile an extractive package. `--json`, `--budget N` (default 2000), `--palace` (attach MemPalace drawers) |
 | `engram search-symbols NAME` | Symbol lookup |
 | `engram search-code "…"` | Keyword (FTS) lookup |
 | `engram status` | DB path, schema, file/symbol/commit counts, `git_head`, last index, stale sample |

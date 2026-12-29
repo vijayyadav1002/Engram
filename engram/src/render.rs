@@ -3,6 +3,9 @@ use crate::types::ContextPackage;
 /// One-line nudge shown when most matching spans were omitted as stale.
 pub const STALE_INDEX_WARNING: &str = "warning: index is stale (most matching spans changed since indexing); run `engram index` before building on this context.";
 
+/// Closing line of a text package. Counted in the budget.
+const ANSWER_FROM_SPANS: &str = "If these spans state the mechanism, answer from them. Verify against the file if the span is partial, stale, or a comment is the only evidence.\n";
+
 /// `Some(STALE_INDEX_WARNING)` when `stats.stale_index` is set, else `None`.
 pub fn stale_warning(pkg: &ContextPackage) -> Option<&'static str> {
     pkg.stats.stale_index.then_some(STALE_INDEX_WARNING)
@@ -49,7 +52,86 @@ pub fn render_digest(pkg: &ContextPackage) -> String {
         }
         out.push_str("```\n");
     }
+    out.push('\n');
+    out.push_str(ANSWER_FROM_SPANS);
     out
+}
+
+/// Compact rendering: one header line per item (path:start-end symbol)
+/// followed by its source. No metadata, why-tags, stats or fences.
+pub fn render_compact(pkg: &ContextPackage) -> String {
+    let mut out = String::new();
+    out.push_str("# ");
+    out.push_str(&pkg.query);
+    out.push('\n');
+    if let Some(w) = stale_warning(pkg) {
+        out.push_str(w);
+        out.push('\n');
+    }
+    for item in &pkg.items {
+        out.push('\n');
+        out.push_str(&item.path);
+        out.push(':');
+        out.push_str(&item.start_line.to_string());
+        out.push('-');
+        out.push_str(&item.end_line.to_string());
+        if let Some(sym) = &item.symbol {
+            out.push(' ');
+            out.push_str(sym);
+        }
+        out.push('\n');
+        out.push_str(&item.text);
+        if !item.text.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push('\n');
+    out.push_str(ANSWER_FROM_SPANS);
+    out
+}
+
+/// Output format whose serialized size the budget is counted against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutputFormat {
+    /// CLI digest (default CLI output).
+    #[default]
+    Digest,
+    /// CLI --json (pretty-printed package).
+    JsonPretty,
+    /// MCP compact text (default MCP get_context output).
+    Compact,
+    /// MCP full package JSON (compact serialization).
+    Json,
+}
+
+/// Estimated tokens of text: characters / 4, rounded up.
+pub fn estimate_tokens(text: &str) -> u32 {
+    text.chars().count().div_ceil(4) as u32
+}
+
+/// The text a caller receives for pkg in format, including the stale-index
+/// warning where that format carries it.
+pub fn render_for_budget(pkg: &ContextPackage, format: OutputFormat) -> String {
+    match format {
+        OutputFormat::Digest => render_digest(pkg),
+        OutputFormat::Compact => render_compact(pkg),
+        OutputFormat::JsonPretty => {
+            let mut s = serde_json::to_string_pretty(pkg).unwrap_or_default();
+            if let Some(w) = stale_warning(pkg) {
+                s.push('\n');
+                s.push_str(w);
+            }
+            s
+        }
+        OutputFormat::Json => {
+            let mut s = serde_json::to_string(pkg).unwrap_or_default();
+            if let Some(w) = stale_warning(pkg) {
+                s.push('\n');
+                s.push_str(w);
+            }
+            s
+        }
+    }
 }
 
 #[cfg(test)]

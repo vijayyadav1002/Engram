@@ -39,25 +39,28 @@ fn get_context_quotes_json_and_yaml_keys() {
     let root = indexed_miniapp();
     let scripts = get_context(&root, "scripts", 3000).unwrap();
     assert!(
-        scripts.items.iter().any(|i| {
-            i.path.ends_with("package.json") && i.text.contains("\"test\"")
-        }),
+        scripts
+            .items
+            .iter()
+            .any(|i| { i.path.ends_with("package.json") && i.text.contains("\"test\"") }),
         "scripts package: {:?}",
         scripts.items.iter().map(|i| &i.path).collect::<Vec<_>>()
     );
     let nested = get_context(&root, "scripts.test", 3000).unwrap();
     assert!(
-        nested.items.iter().any(|i| {
-            i.path.ends_with("package.json") && i.text.contains("echo ok")
-        }),
+        nested
+            .items
+            .iter()
+            .any(|i| { i.path.ends_with("package.json") && i.text.contains("echo ok") }),
         "scripts.test package: {:?}",
         nested.items.iter().map(|i| &i.path).collect::<Vec<_>>()
     );
     let services = get_context(&root, "services", 3000).unwrap();
     assert!(
-        services.items.iter().any(|i| {
-            i.path.ends_with("values.yaml") && i.text.contains("web")
-        }),
+        services
+            .items
+            .iter()
+            .any(|i| { i.path.ends_with("values.yaml") && i.text.contains("web") }),
         "services package: {:?}",
         services.items.iter().map(|i| &i.path).collect::<Vec<_>>()
     );
