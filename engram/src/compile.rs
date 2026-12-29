@@ -271,7 +271,7 @@ pub fn get_context_with(
     let accepted_ids: HashSet<i64> = by_id.keys().copied().collect();
 
     let alias_only = alias_syms.iter().filter(|a| !a.prefix).count();
-    let (fts_hits, or_paths) = collect_fts(&store, &plan)?;
+    let (fts_hits, or_paths) = collect_fts(&store, &plan, is_how_it_works(query))?;
     let (neighbor_cands, mut neighbor_edges) = collect_neighbors(&store, &symbol_hits, &mut by_id)?;
 
     let mut terms_for_heading = plan.symbol_terms.clone();
@@ -546,7 +546,8 @@ pub fn get_context_with(
     pkg.edges = package_edges(&pkg.items, &neighbor_edges);
     pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
 
-    enforce_json_cap(&mut pkg, &neighbor_edges);
+    let terms = coverage_terms(&plan);
+    enforce_json_cap(&mut pkg, &neighbor_edges, &terms);
     let included = pkg
         .items
         .iter()
@@ -562,7 +563,15 @@ pub fn get_context_with(
         commits_considered,
         included,
     };
-    attach_palace(&mut pkg, root, query, budget_tokens, &opts, &neighbor_edges);
+    attach_palace(
+        &mut pkg,
+        root,
+        query,
+        budget_tokens,
+        &opts,
+        &neighbor_edges,
+        &terms,
+    );
     if is_why_or_history(query) {
         // Commits and ADRs answer a why question. Do not move code in front
         // of them. Still pin code that already ranks ahead, so the budget
@@ -584,7 +593,13 @@ pub fn get_context_with(
         // trim. Exact symbol hits stay in front of it.
         pin_best_coverage(&mut pkg.items, root, query, &plan);
     }
-    fit_output_budget(&mut pkg, budget_tokens, opts.format, &neighbor_edges);
+    fit_output_budget(
+        &mut pkg,
+        budget_tokens,
+        opts.format,
+        &neighbor_edges,
+        &terms,
+    );
     Ok(pkg)
 }
 
@@ -741,12 +756,15 @@ fn pin_best_coverage(items: &mut Vec<ContextItem>, root: &Path, query: &str, pla
 }
 
 /// Drop lowest-ranked items from the end until the rendered output fits the
-/// budget, then record the rendered size as used_tokens.
+/// budget, then record the rendered size as used_tokens. A symbol that cannot
+/// fit whole is trimmed to its signature, docstring, and most relevant lines
+/// instead of being dropped when it is the only result.
 fn fit_output_budget(
     pkg: &mut ContextPackage,
     budget_tokens: u32,
     format: crate::render::OutputFormat,
     neighbors: &[NeighborHit],
+    terms: &[String],
 ) {
     let set_git_included = |pkg: &mut ContextPackage| {
         pkg.stats.git.included = pkg
@@ -757,8 +775,17 @@ fn fit_output_budget(
     };
     set_git_included(pkg);
     set_used_tokens(pkg, format);
+    let mut phase = vec![0u8; pkg.items.len()];
     while pkg.used_tokens > budget_tokens && !pkg.items.is_empty() {
+        if trim_oversized_symbol(pkg, &mut phase, terms, |item| {
+            crate::render::estimate_tokens(&item.text) + 80 > budget_tokens
+        }) {
+            set_git_included(pkg);
+            set_used_tokens(pkg, format);
+            continue;
+        }
         let removed = pkg.items.pop().expect("non-empty");
+        phase.pop();
         if removed.why.iter().any(|w| w == "palace") {
             if let Some(p) = pkg.stats.palace.as_mut() {
                 p.included = p.included.saturating_sub(1);
@@ -1216,7 +1243,11 @@ fn fts_phrase(term: &str) -> String {
 
 /// Returns the hits in rank order (strict hits first, then OR fallback hits)
 /// and the set of paths that only matched through the OR fallback.
-fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<(Vec<FtsHit>, HashSet<String>), Error> {
+fn collect_fts(
+    store: &Store,
+    plan: &QueryPlan,
+    reserve_source: bool,
+) -> Result<(Vec<FtsHit>, HashSet<String>), Error> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut or_paths = HashSet::new();
@@ -1225,12 +1256,12 @@ fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<(Vec<FtsHit>, HashSet<
             if seen.insert(h.path.clone()) {
                 out.push(h);
                 if out.len() >= CAP_FTS {
-                    return Ok((out, or_paths));
+                    break;
                 }
             }
         }
         let terms: Vec<&str> = plan.fts_query.split_whitespace().collect();
-        if out.len() < OR_FALLBACK_BELOW && terms.len() >= 2 {
+        if out.len() < OR_FALLBACK_BELOW && out.len() < CAP_FTS && terms.len() >= 2 {
             let or_q = terms
                 .iter()
                 .map(|t| fts_phrase(t))
@@ -1257,12 +1288,71 @@ fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<(Vec<FtsHit>, HashSet<
             if seen.insert(h.path.clone()) {
                 out.push(h);
                 if out.len() >= CAP_FTS {
-                    return Ok((out, or_paths));
+                    break;
                 }
             }
         }
     }
+    if reserve_source {
+        reserve_source_hits(store, plan, &mut out, &mut seen)?;
+    }
     Ok((out, or_paths))
+}
+
+/// Non-doc files kept for a how-does-it-work question when docs would
+/// otherwise take every FTS slot.
+const SOURCE_RESERVE: usize = 5;
+const WIDE_FTS: usize = CAP_FTS * 3;
+
+fn reserve_source_hits(
+    store: &Store,
+    plan: &QueryPlan,
+    out: &mut Vec<FtsHit>,
+    seen: &mut HashSet<String>,
+) -> Result<(), Error> {
+    if plan.fts_query.is_empty() {
+        return Ok(());
+    }
+    let present = out
+        .iter()
+        .filter(|hit| !is_manifest_or_doc(&hit.path))
+        .count();
+    if present >= SOURCE_RESERVE {
+        return Ok(());
+    }
+    let need = SOURCE_RESERVE - present;
+    let wide = fts_try(store, &plan.fts_query, WIDE_FTS)?;
+    let mut extra = Vec::new();
+    for hit in wide {
+        if seen.contains(&hit.path) || is_manifest_or_doc(&hit.path) {
+            continue;
+        }
+        extra.push(hit);
+        if extra.len() >= need {
+            break;
+        }
+    }
+    if extra.is_empty() {
+        return Ok(());
+    }
+    let mut to_free = extra.len();
+    while to_free > 0 && out.len() + to_free > CAP_FTS {
+        let Some(pos) = out.iter().rposition(|hit| is_manifest_or_doc(&hit.path)) else {
+            break;
+        };
+        let removed = out.remove(pos);
+        seen.remove(&removed.path);
+        to_free -= 1;
+    }
+    for hit in extra {
+        if out.len() >= CAP_FTS {
+            break;
+        }
+        if seen.insert(hit.path.clone()) {
+            out.push(hit);
+        }
+    }
+    Ok(())
 }
 
 fn hyphen_underscore_or_query(query: &str) -> Option<String> {
@@ -1881,12 +1971,67 @@ fn is_test_or_fixture(path: &str) -> bool {
                 .any(|p| *p == "spec" || *p == "test"))
 }
 
+fn query_words(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+/// "how does the widget pipeline work?" — mechanism questions, not every "how".
+fn is_how_it_works(query: &str) -> bool {
+    let words = query_words(query);
+    words.iter().any(|w| w == "how") && words.iter().any(|w| w == "work" || w == "works")
+}
+
+fn is_test_word(word: &str) -> bool {
+    matches!(
+        word,
+        "test" | "tests" | "testing" | "spec" | "specs" | "fixture" | "fixtures"
+    )
+}
+
+/// The word after "test" names the test itself (`test file`, `test suite`),
+/// not a source component (`test runner`).
+fn is_test_meta(word: &str) -> bool {
+    matches!(
+        word,
+        "case"
+            | "cases"
+            | "suite"
+            | "suites"
+            | "file"
+            | "files"
+            | "function"
+            | "functions"
+            | "method"
+            | "methods"
+            | "code"
+            | "module"
+            | "modules"
+            | "class"
+            | "classes"
+            | "coverage"
+            | "data"
+    )
+}
+
 fn query_mentions_tests(query: &str) -> bool {
-    query.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
-        matches!(
-            w.to_ascii_lowercase().as_str(),
-            "test" | "tests" | "testing" | "spec" | "specs" | "fixture" | "fixtures"
-        )
+    let words = query_words(query);
+    words.iter().enumerate().any(|(i, word)| {
+        if !is_test_word(word) {
+            return false;
+        }
+        // "tests" / "specs" / "fixtures" ask for the suite.
+        if matches!(word.as_str(), "tests" | "specs" | "fixtures") {
+            return true;
+        }
+        // "test runner" modifies a source component, so test files stay down-ranked.
+        match words.get(i + 1).map(String::as_str) {
+            Some(next) if !is_stopword(next) && !is_test_word(next) && !is_test_meta(next) => false,
+            _ => true,
+        }
     })
 }
 
@@ -2525,6 +2670,7 @@ fn attach_palace(
     budget_tokens: u32,
     opts: &GetContextOpts,
     neighbors: &[NeighborHit],
+    terms: &[String],
 ) {
     let env = std::env::var("ENGRAM_PALACE").ok();
     let cfg = read_config_text(root);
@@ -2616,7 +2762,7 @@ fn attach_palace(
                 included,
                 dropped_for_budget,
             });
-            enforce_json_cap(pkg, neighbors);
+            enforce_json_cap(pkg, neighbors, terms);
             if let Some(p) = pkg.stats.palace.as_mut() {
                 let kept = pkg
                     .items
@@ -2663,7 +2809,8 @@ fn stale_index_flag(stale_omitted: u32, items_len: usize) -> bool {
     stale_omitted * 2 > (items_len as u32 + stale_omitted)
 }
 
-fn enforce_json_cap(pkg: &mut ContextPackage, neighbors: &[NeighborHit]) {
+fn enforce_json_cap(pkg: &mut ContextPackage, neighbors: &[NeighborHit], terms: &[String]) {
+    let mut phase = vec![0u8; pkg.items.len()];
     loop {
         let Ok(bytes) = serde_json::to_vec(pkg) else {
             break;
@@ -2671,15 +2818,187 @@ fn enforce_json_cap(pkg: &mut ContextPackage, neighbors: &[NeighborHit]) {
         if bytes.len() <= MAX_JSON_BYTES {
             break;
         }
+        if trim_oversized_symbol(pkg, &mut phase, terms, |item| {
+            item.text.len() + 4_096 > MAX_JSON_BYTES
+        }) {
+            pkg.used_tokens = pkg.items.iter().map(|i| token_cost(&i.text)).sum();
+            pkg.edges = package_edges(&pkg.items, neighbors);
+            pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
+            continue;
+        }
         if pkg.items.pop().is_none() {
             pkg.stats.truncated = true;
             break;
         }
+        phase.pop();
         pkg.stats.truncated = true;
         pkg.used_tokens = pkg.items.iter().map(|i| token_cost(&i.text)).sum();
         pkg.edges = package_edges(&pkg.items, neighbors);
         pkg.stats.stale_index = stale_index_flag(pkg.stats.stale_omitted, pkg.items.len());
     }
+}
+
+struct TrimmedExcerpt {
+    text: String,
+    end_line: u32,
+}
+
+fn symbol_text_can_trim(item: &ContextItem) -> bool {
+    item.symbol.is_some()
+        && !item.path.starts_with("git://")
+        && !matches!(item.kind.as_deref(), Some("palace" | "commit"))
+        && item.text.lines().nth(1).is_some()
+}
+
+/// `phase` 0 trims to the signature, docstring, and relevant lines.
+/// `phase` 1 keeps the signature only. Returns true when the text shrinks.
+fn trim_oversized_symbol(
+    pkg: &mut ContextPackage,
+    phase: &mut Vec<u8>,
+    terms: &[String],
+    exceeds: impl Fn(&ContextItem) -> bool,
+) -> bool {
+    let Some(i) = (0..pkg.items.len()).rev().find(|&i| {
+        phase.get(i).copied().unwrap_or(2) < 2
+            && exceeds(&pkg.items[i])
+            && symbol_text_can_trim(&pkg.items[i])
+    }) else {
+        return false;
+    };
+    let trimmed = if phase[i] == 0 {
+        trim_symbol_excerpt(&pkg.items[i], terms, 8)
+    } else {
+        signature_only(&pkg.items[i])
+    };
+    phase[i] = phase[i].saturating_add(1);
+    if trimmed.text.len() >= pkg.items[i].text.len() {
+        // This phase did not shrink. Try the next one immediately.
+        return trim_oversized_symbol(pkg, phase, terms, exceeds);
+    }
+    pkg.items[i].text = trimmed.text;
+    pkg.items[i].end_line = trimmed.end_line;
+    pkg.stats.truncated = true;
+    true
+}
+
+fn signature_only(item: &ContextItem) -> TrimmedExcerpt {
+    let line = item
+        .text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    TrimmedExcerpt {
+        text: format!("{line}\n"),
+        end_line: item.start_line,
+    }
+}
+
+fn trim_symbol_excerpt(
+    item: &ContextItem,
+    terms: &[String],
+    relevant_limit: usize,
+) -> TrimmedExcerpt {
+    let lines: Vec<&str> = item.text.lines().collect();
+    if lines.is_empty() {
+        return TrimmedExcerpt {
+            text: item.text.clone(),
+            end_line: item.end_line,
+        };
+    }
+    let sig = lines
+        .iter()
+        .position(|line| !line.trim().is_empty())
+        .unwrap_or(0);
+    let mut keep: BTreeSet<usize> = BTreeSet::new();
+    keep.insert(sig);
+    if let Some((lo, hi)) = docstring_range(&lines, sig) {
+        for i in lo..=hi {
+            keep.insert(i);
+        }
+    }
+    if relevant_limit > 0 {
+        let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+        let mut scored = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if keep.contains(&i) {
+                continue;
+            }
+            let score = line_term_score(line, &term_stems);
+            if score > 0 {
+                scored.push((score, i));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.truncate(relevant_limit);
+        for (_, i) in scored {
+            keep.insert(i);
+        }
+    }
+    let mut text = String::new();
+    let mut prev: Option<usize> = None;
+    let mut last = sig;
+    for i in &keep {
+        if prev.is_some_and(|p| *i > p + 1) {
+            text.push_str("...\n");
+        }
+        text.push_str(lines[*i]);
+        text.push('\n');
+        prev = Some(*i);
+        last = *i;
+    }
+    TrimmedExcerpt {
+        text,
+        end_line: item.start_line.saturating_add(last as u32),
+    }
+}
+
+/// Docstring or leading comment immediately under the signature.
+/// Indexes are into `lines`.
+fn docstring_range(lines: &[&str], sig: usize) -> Option<(usize, usize)> {
+    let mut i = sig + 1;
+    while i < lines.len() && lines[i].trim().is_empty() {
+        i += 1;
+    }
+    if i >= lines.len() {
+        return None;
+    }
+    let trimmed = lines[i].trim();
+    if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+        let quote = &trimmed[..3];
+        if trimmed[3..].contains(quote) {
+            return Some((i, i));
+        }
+        let start = i;
+        let mut j = i + 1;
+        while j < lines.len() && j <= start + 30 {
+            if lines[j].contains(quote) {
+                return Some((start, j));
+            }
+            j += 1;
+        }
+        return Some((start, (start + 12).min(lines.len() - 1)));
+    }
+    let comment = trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("///");
+    if !comment {
+        return None;
+    }
+    let start = i;
+    while i + 1 < lines.len() && i < start + 30 {
+        let next = lines[i + 1].trim();
+        if next.starts_with('#')
+            || next.starts_with("//")
+            || next.starts_with('*')
+            || next.starts_with("/*")
+        {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some((start, i))
 }
 
 fn collect_symbols_tagged(
