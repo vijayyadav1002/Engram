@@ -271,7 +271,7 @@ pub fn get_context_with(
     let accepted_ids: HashSet<i64> = by_id.keys().copied().collect();
 
     let alias_only = alias_syms.iter().filter(|a| !a.prefix).count();
-    let (fts_hits, or_paths) = collect_fts(&store, &plan, is_how_it_works(query))?;
+    let (fts_hits, or_paths) = collect_fts(&store, &plan, is_code_behavior(query))?;
     let (neighbor_cands, mut neighbor_edges) = collect_neighbors(&store, &symbol_hits, &mut by_id)?;
 
     let mut terms_for_heading = plan.symbol_terms.clone();
@@ -585,6 +585,9 @@ pub fn get_context_with(
         pin_best_coverage(&mut head, root, query, &plan);
         head.append(&mut pkg.items);
         pkg.items = head;
+    } else if asks_for_docs(query) {
+        // Docs stay in front. Pinning source over them would undo that.
+        pin_code_ahead_of_commits(&mut pkg.items);
     } else {
         // Commits sort with source and used to fill the budget before the code
         // that answers the question. Keep two, after the code.
@@ -757,8 +760,10 @@ fn pin_best_coverage(items: &mut Vec<ContextItem>, root: &Path, query: &str, pla
 
 /// Drop lowest-ranked items from the end until the rendered output fits the
 /// budget, then record the rendered size as used_tokens. A symbol that cannot
-/// fit whole is trimmed to its signature, docstring, and most relevant lines
-/// instead of being dropped when it is the only result.
+/// fit whole is trimmed to its signature, matching method signatures, matching
+/// code lines, and a short docstring. Extra docstring text is kept only when
+/// none of those lines match. The trimmed form is dropped when it still does
+/// not fit.
 fn fit_output_budget(
     pkg: &mut ContextPackage,
     budget_tokens: u32,
@@ -1299,7 +1304,7 @@ fn collect_fts(
     Ok((out, or_paths))
 }
 
-/// Non-doc files kept for a how-does-it-work question when docs would
+/// Non-doc files kept for a code-behavior question when docs would
 /// otherwise take every FTS slot.
 const SOURCE_RESERVE: usize = 5;
 const WIDE_FTS: usize = CAP_FTS * 3;
@@ -1979,10 +1984,32 @@ fn query_words(query: &str) -> Vec<String> {
         .collect()
 }
 
-/// "how does the widget pipeline work?" — mechanism questions, not every "how".
-fn is_how_it_works(query: &str) -> bool {
-    let words = query_words(query);
-    words.iter().any(|w| w == "how") && words.iter().any(|w| w == "work" || w == "works")
+/// The question asks for documentation, so docs stay ahead of source.
+fn asks_for_docs(query: &str) -> bool {
+    query_words(query).iter().any(|word| {
+        matches!(
+            word.as_str(),
+            "doc"
+                | "docs"
+                | "document"
+                | "documents"
+                | "documentation"
+                | "documented"
+                | "readme"
+                | "changelog"
+        )
+    })
+}
+
+/// A question about how code behaves. "work" is not required.
+/// "how is the widget pipeline invoked?" counts. A docs question does not.
+fn is_code_behavior(query: &str) -> bool {
+    if asks_for_docs(query) {
+        return false;
+    }
+    query_words(query)
+        .iter()
+        .any(|word| matches!(word.as_str(), "how" | "where" | "when"))
 }
 
 fn is_test_word(word: &str) -> bool {
@@ -2076,6 +2103,7 @@ fn classify_noise(spans: &mut [SpanCand], root: &Path, query: &str) {
     let plan = plan_query(query);
     let mentions_tests = query_mentions_tests(query);
     let history = is_why_or_history(query);
+    let doc_question = asks_for_docs(query);
     let mut generated_cache: HashMap<String, bool> = HashMap::new();
     for s in spans.iter_mut() {
         if s.path.starts_with("git://") {
@@ -2100,7 +2128,15 @@ fn classify_noise(spans: &mut [SpanCand], root: &Path, query: &str) {
             } else {
                 NOISE_GENERATED
             }
-        } else if is_manifest_or_doc(&s.path) && !named {
+        } else if is_manifest_or_doc(&s.path) {
+            // A docs question ranks the docs with source. Other docs stay behind
+            // unless the query names that file.
+            if doc_question || named {
+                NOISE_SOURCE
+            } else {
+                NOISE_DOC
+            }
+        } else if doc_question && !is_test_or_fixture(&s.path) {
             NOISE_DOC
         } else if is_test_or_fixture(&s.path) && !mentions_tests && !named {
             NOISE_TEST
@@ -2850,7 +2886,8 @@ fn symbol_text_can_trim(item: &ContextItem) -> bool {
         && item.text.lines().nth(1).is_some()
 }
 
-/// `phase` 0 trims to the signature, docstring, and relevant lines.
+/// `phase` 0 keeps the signature, matching method signatures, and matching
+/// code lines ahead of extra docstring text.
 /// `phase` 1 keeps the signature only. Returns true when the text shrinks.
 fn trim_oversized_symbol(
     pkg: &mut ContextPackage,
@@ -2879,6 +2916,17 @@ fn trim_oversized_symbol(
     pkg.items[i].end_line = trimmed.end_line;
     pkg.stats.truncated = true;
     true
+}
+
+fn is_method_signature_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let t = t.strip_prefix("async ").unwrap_or(t).trim_start();
+    let t = t.strip_prefix("pub ").unwrap_or(t).trim_start();
+    let t = t.strip_prefix("async ").unwrap_or(t).trim_start();
+    t.starts_with("def ")
+        || t.starts_with("fn ")
+        || t.starts_with("func ")
+        || t.starts_with("function ")
 }
 
 fn signature_only(item: &ContextItem) -> TrimmedExcerpt {
@@ -2911,27 +2959,59 @@ fn trim_symbol_excerpt(
         .unwrap_or(0);
     let mut keep: BTreeSet<usize> = BTreeSet::new();
     keep.insert(sig);
-    if let Some((lo, hi)) = docstring_range(&lines, sig) {
-        for i in lo..=hi {
-            keep.insert(i);
+    let doc = docstring_range(&lines, sig);
+    // The first docstring line is the summary. The rest is extra text.
+    if let Some((lo, _)) = doc {
+        keep.insert(lo);
+    }
+    let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+    let exact_class =
+        item.kind.as_deref() == Some("class") && item.why.iter().any(|w| w == "exact_symbol");
+    let mut methods: Vec<(u32, usize)> = Vec::new();
+    let mut code: Vec<(u32, usize)> = Vec::new();
+    let mut extra_doc: Vec<(u32, usize)> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if keep.contains(&i) {
+            continue;
+        }
+        let in_doc = doc.is_some_and(|(lo, hi)| i >= lo && i <= hi);
+        let method = is_method_signature_line(line);
+        let score = line_term_score(line, &term_stems);
+        // An exact class-name query asks for that class. Its method signatures
+        // are the definition, even when the method name is not the class name.
+        if exact_class && method && !in_doc {
+            methods.push((score.max(1), i));
+            continue;
+        }
+        if score == 0 {
+            continue;
+        }
+        if in_doc {
+            extra_doc.push((score, i));
+        } else if method {
+            methods.push((score, i));
+        } else {
+            code.push((score, i));
         }
     }
+    let by_score = |a: &(u32, usize), b: &(u32, usize)| b.0.cmp(&a.0).then(a.1.cmp(&b.1));
+    methods.sort_by(by_score);
+    code.sort_by(by_score);
+    extra_doc.sort_by(by_score);
+    for (_, i) in &methods {
+        keep.insert(*i);
+    }
     if relevant_limit > 0 {
-        let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
-        let mut scored = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            if keep.contains(&i) {
-                continue;
-            }
-            let score = line_term_score(line, &term_stems);
-            if score > 0 {
-                scored.push((score, i));
-            }
+        code.truncate(relevant_limit);
+        for (_, i) in &code {
+            keep.insert(*i);
         }
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        scored.truncate(relevant_limit);
-        for (_, i) in scored {
-            keep.insert(i);
+    }
+    // Extra docstring text fills slots only when no method or code line matched.
+    if methods.is_empty() && code.is_empty() && relevant_limit > 0 {
+        extra_doc.truncate(relevant_limit);
+        for (_, i) in &extra_doc {
+            keep.insert(*i);
         }
     }
     let mut text = String::new();
@@ -2952,6 +3032,10 @@ fn trim_symbol_excerpt(
     }
 }
 
+/// How far to scan for a closing triple quote. Past this, the quote is treated
+/// as unclosed so the body underneath is still eligible to keep.
+const DOCSTRING_SEARCH: usize = 120;
+
 /// Docstring or leading comment immediately under the signature.
 /// Indexes are into `lines`.
 fn docstring_range(lines: &[&str], sig: usize) -> Option<(usize, usize)> {
@@ -2970,7 +3054,9 @@ fn docstring_range(lines: &[&str], sig: usize) -> Option<(usize, usize)> {
         }
         let start = i;
         let mut j = i + 1;
-        while j < lines.len() && j <= start + 30 {
+        // A class docstring can run past 30 lines. Stop at the closer when it
+        // is there. An unclosed quote must not swallow the methods below it.
+        while j < lines.len() && j <= start + DOCSTRING_SEARCH {
             if lines[j].contains(quote) {
                 return Some((start, j));
             }
