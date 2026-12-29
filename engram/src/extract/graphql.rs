@@ -187,9 +187,7 @@ pub fn extract(source: &str) -> Extraction {
             if ident.is_empty() {
                 continue;
             }
-            let sig = op_type
-                .map(|n| text(source, n))
-                .filter(|s| !s.is_empty());
+            let sig = op_type.map(|n| text(source, n)).filter(|s| !s.is_empty());
             push_symbol(
                 &mut symbols,
                 ident.clone(),

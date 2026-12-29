@@ -55,6 +55,68 @@ fn porter_stemming_matches_inflected_question_words() {
 }
 
 #[test]
+fn common_domain_words_still_find_user_code() {
+    let root = repo(&[
+        (
+            "app/models.py",
+            "class User:\n    \"\"\"The User model.\"\"\"\n    email = 'e'\n",
+        ),
+        (
+            "app/users.py",
+            "def get_all_users():\n    return list_users()\n\ndef list_users():\n    return []\n",
+        ),
+        (
+            "app/billing.py",
+            "class Invoice:\n    \"\"\"Invoice model for accounts.\"\"\"\n    total = 1\n",
+        ),
+    ]);
+
+    let user = get_context(&root, "user", 2000).unwrap();
+    let user_paths = paths(&user);
+    assert!(
+        user_paths
+            .iter()
+            .any(|p| p == "app/models.py" || p == "app/users.py"),
+        "query 'user' should find the user code: {user_paths:?}"
+    );
+    assert_ne!(
+        user_paths.first().map(String::as_str),
+        Some("app/billing.py"),
+        "billing is not the user code: {user_paths:?}"
+    );
+
+    let all = get_context(&root, "how do I get all users?", 2000).unwrap();
+    let all_paths = paths(&all);
+    let users_at = all_paths.iter().position(|p| p == "app/users.py");
+    assert!(
+        users_at.is_some(),
+        "get all users should find app/users.py: {all_paths:?}"
+    );
+    if let Some(billing_at) = all_paths.iter().position(|p| p == "app/billing.py") {
+        assert!(
+            users_at.unwrap() < billing_at,
+            "users.py should rank ahead of the invoice model: {all_paths:?}"
+        );
+    }
+
+    let model = get_context(&root, "Where is the User model?", 2000).unwrap();
+    let model_paths = paths(&model);
+    let user_model = model_paths.iter().position(|p| p == "app/models.py");
+    let billing = model_paths.iter().position(|p| p == "app/billing.py");
+    assert!(
+        user_model.is_some(),
+        "User model should find app/models.py: {model_paths:?}"
+    );
+    if let Some(billing_at) = billing {
+        assert!(
+            user_model.unwrap() < billing_at,
+            "the User model should rank ahead of the invoice model: {model_paths:?}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn question_words_are_not_required_terms() {
     for w in ["are", "does", "do", "when", "did", "was", "were", "can"] {
         let plan = plan_query(&format!("{w} widgets"));
@@ -70,12 +132,17 @@ fn name_the_file_is_not_a_symbol_query() {
         "How are user passwords hashed? Name the file and the algorithm used for new passwords.",
     );
     assert!(
-        !plan.symbol_terms.iter().any(|t| t.eq_ignore_ascii_case("name")),
+        !plan
+            .symbol_terms
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("name")),
         "Name is an instruction, not a symbol: {:?}",
         plan.symbol_terms
     );
     let fts = plan.fts_query.to_ascii_lowercase();
-    assert!(!fts.split_whitespace().any(|w| w == "name" || w == "file" || w == "new"));
+    assert!(!fts
+        .split_whitespace()
+        .any(|w| w == "name" || w == "file" || w == "new"));
 }
 
 #[test]
@@ -114,12 +181,17 @@ fn strict_hits_rank_above_or_fallback_hits() {
     let strict = ps.iter().position(|p| p == "src/strict.py");
     assert!(strict.is_some(), "strict hit missing: {ps:?}");
     assert!(
-        ["src/loose_a.py", "src/loose_b.py"].iter().any(|l| ps.iter().any(|p| p == l)),
+        ["src/loose_a.py", "src/loose_b.py"]
+            .iter()
+            .any(|l| ps.iter().any(|p| p == l)),
         "OR fallback should add partial matches here: {ps:?}"
     );
     for loose in ["src/loose_a.py", "src/loose_b.py"] {
         if let Some(i) = ps.iter().position(|p| p == loose) {
-            assert!(strict.unwrap() < i, "OR hit {loose} outranked strict hit: {ps:?}");
+            assert!(
+                strict.unwrap() < i,
+                "OR hit {loose} outranked strict hit: {ps:?}"
+            );
         }
     }
 }
@@ -149,7 +221,10 @@ fn explanatory_class_body_outranks_earlier_sibling() {
         2000,
     )
     .unwrap();
-    let cascade = pkg.items.iter().any(|item| item.text.contains("cascade_delete"));
+    let cascade = pkg
+        .items
+        .iter()
+        .any(|item| item.text.contains("cascade_delete"));
     assert!(
         cascade,
         "package dropped the relationship that explains the delete: {:?}",
@@ -185,7 +260,11 @@ fn exact_symbol_match_stays_above_text_matches() {
     let pkg = get_context(&root, "compute_totals", 3000).unwrap();
     let first = pkg.items.first().expect("some item");
     assert_eq!(first.path, "src/a.py", "items: {:?}", paths(&pkg));
-    assert!(first.why.iter().any(|w| w == "exact_symbol"), "{:?}", first.why);
+    assert!(
+        first.why.iter().any(|w| w == "exact_symbol"),
+        "{:?}",
+        first.why
+    );
 }
 
 fn fts_sql(db: &PathBuf, name: &str) -> String {
@@ -252,12 +331,20 @@ fn migrating_version_2_index_rebuilds_fts_with_porter_and_keeps_rows() {
 
     // Stemmed lookup works on the migrated index without a forced reindex.
     let pkg = get_context(&root, "passwords hashed", 3000).unwrap();
-    assert!(paths(&pkg).iter().any(|p| p == "src/security.py"), "{:?}", paths(&pkg));
+    assert!(
+        paths(&pkg).iter().any(|p| p == "src/security.py"),
+        "{:?}",
+        paths(&pkg)
+    );
 
     // Incremental index after migration still works and keeps stemming.
     index_repo(&root, false).unwrap();
     let pkg = get_context(&root, "passwords hashed", 3000).unwrap();
-    assert!(paths(&pkg).iter().any(|p| p == "src/security.py"), "{:?}", paths(&pkg));
+    assert!(
+        paths(&pkg).iter().any(|p| p == "src/security.py"),
+        "{:?}",
+        paths(&pkg)
+    );
 }
 
 #[test]
@@ -357,7 +444,9 @@ fn dummy_hash_body_is_in_the_package() {
     )
     .unwrap();
     assert!(
-        pkg.items.iter().any(|item| item.text.contains("DUMMY_HASH")),
+        pkg.items
+            .iter()
+            .any(|item| item.text.contains("DUMMY_HASH")),
         "explanatory body missing: {:?}",
         pkg.items
             .iter()
@@ -395,7 +484,9 @@ fn database_session_question_includes_get_db() {
     .unwrap();
     assert!(
         pkg.items.iter().any(|item| {
-            item.path.ends_with("deps.py") && item.text.contains("get_db") && item.text.contains("Session")
+            item.path.ends_with("deps.py")
+                && item.text.contains("get_db")
+                && item.text.contains("Session")
         }),
         "get_db missing: {:?}",
         paths(&pkg)
@@ -432,7 +523,9 @@ fn dummy_hash_survives_when_email_helper_sits_above_it() {
     )
     .unwrap();
     assert!(
-        pkg.items.iter().any(|item| item.text.contains("DUMMY_HASH")),
+        pkg.items
+            .iter()
+            .any(|item| item.text.contains("DUMMY_HASH")),
         "explanatory body missing: {:?}",
         pkg.items
             .iter()
@@ -474,7 +567,9 @@ fn cascade_class_survives_a_small_budget() {
     )
     .unwrap();
     assert!(
-        pkg.items.iter().any(|item| item.text.contains("cascade_delete")),
+        pkg.items
+            .iter()
+            .any(|item| item.text.contains("cascade_delete")),
         "cascade trimmed: {:?}",
         pkg.items
             .iter()

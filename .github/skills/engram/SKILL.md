@@ -14,7 +14,7 @@ Routing:
 engram get-context "<question>" --budget 2000
 ```
 
-- If those spans state the mechanism, answer from them and stop. Do not grep that question or re-read those files.
+- If those spans state the mechanism, answer from them. Verify against the file if the span is partial, stale, or a comment is the only evidence.
 - If Engram returns nothing useful, do not retry with several rewordings. Fall back to normal search.
 
 This applies whether or not MCP servers are configured.

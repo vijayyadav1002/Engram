@@ -54,9 +54,17 @@ def mcp_compact(binary, repo, question, budget):
     return "\n".join(c["text"] for c in resp["result"]["content"])
 
 
-def evaluate(binary, repo, budget):
+def load_questions(path):
+    with open(path) as f:
+        data = json.load(f)
+    if isinstance(data, dict):
+        data = data["questions"]
+    return [(row["question"], list(row["expected"])) for row in data]
+
+
+def evaluate(binary, repo, budget, questions=None):
     rows = []
-    for question, expected in QUESTIONS:
+    for question, expected in questions or QUESTIONS:
         js = run(binary, repo, ["get-context", question, "--json", "--budget", str(budget)])
         digest = run(binary, repo, ["get-context", question, "--budget", str(budget)])
         pkg = json.loads(js)
@@ -120,8 +128,13 @@ def main():
     ap.add_argument("--budget", type=int, default=3000)
     ap.add_argument("--json-out")
     ap.add_argument("--label", default="")
+    ap.add_argument(
+        "--questions",
+        help="JSON file of {question, expected} rows. Default is the FastAPI template set.",
+    )
     a = ap.parse_args()
-    rows = evaluate(a.bin, a.repo, a.budget)
+    questions = load_questions(a.questions) if a.questions else None
+    rows = evaluate(a.bin, a.repo, a.budget, questions)
     print(markdown(rows, a.budget, a.label))
     if a.json_out:
         with open(a.json_out, "w") as f:

@@ -84,7 +84,9 @@ pub fn should_skip(root: &Path, rel_posix: &str, bytes: Option<&[u8]>) -> SkipKi
 }
 
 fn path_has_skip_dir(rel_posix: &str) -> bool {
-    rel_posix.split('/').any(|c| !c.is_empty() && SKIP_DIRS.contains(&c))
+    rel_posix
+        .split('/')
+        .any(|c| !c.is_empty() && SKIP_DIRS.contains(&c))
 }
 
 fn file_name_of(rel_posix: &str) -> &str {

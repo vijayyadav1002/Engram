@@ -1,0 +1,37 @@
+{
+  "repo": "https://github.com/pallets/click",
+  "commit": "fb0a8e1a6283e5267478120a6cc0a01909fff3b0",
+  "note": "Expected files were chosen by reading src/click at this commit, before any engram get-context run on this repo. Do not edit them to match retrieval output.",
+  "questions": [
+    {
+      "question": "how does a command get invoked?",
+      "expected": ["src/click/core.py"],
+      "because": "Command.invoke calls ctx.invoke(self.callback, **ctx.params)."
+    },
+    {
+      "question": "how does confirmation prompting work?",
+      "expected": ["src/click/termui.py"],
+      "because": "confirm() reads y/yes and n/no and can raise Abort."
+    },
+    {
+      "question": "where is shell completion implemented?",
+      "expected": ["src/click/shell_completion.py"],
+      "because": "shell_complete and the Bash, Zsh, Fish, and PowerShell completers live here."
+    },
+    {
+      "question": "how does the Path type check that a path exists?",
+      "expected": ["src/click/types.py"],
+      "because": "Path.convert stats the path and fails when exists is set and the stat fails."
+    },
+    {
+      "question": "how does a missing parameter get reported?",
+      "expected": ["src/click/exceptions.py", "src/click/core.py"],
+      "because": "MissingParameter is defined in exceptions.py and raised from parameter processing in core.py."
+    },
+    {
+      "question": "how does the test runner invoke a command?",
+      "expected": ["src/click/testing.py"],
+      "because": "CliRunner.invoke forwards arguments to Command.main in an isolated environment."
+    }
+  ]
+}

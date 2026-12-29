@@ -4,7 +4,7 @@ use crate::types::ContextPackage;
 pub const STALE_INDEX_WARNING: &str = "warning: index is stale (most matching spans changed since indexing); run `engram index` before building on this context.";
 
 /// Closing line of a text package. Counted in the budget.
-const ANSWER_FROM_SPANS: &str = "If these spans state the mechanism, answer and stop. Do not grep.\n";
+const ANSWER_FROM_SPANS: &str = "If these spans state the mechanism, answer from them. Verify against the file if the span is partial, stale, or a comment is the only evidence.\n";
 
 /// `Some(STALE_INDEX_WARNING)` when `stats.stale_index` is set, else `None`.
 pub fn stale_warning(pkg: &ContextPackage) -> Option<&'static str> {

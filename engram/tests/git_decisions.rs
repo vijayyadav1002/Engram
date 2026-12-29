@@ -105,6 +105,39 @@ fn why_websockets_includes_decision_commit_and_code() {
 }
 
 #[test]
+fn why_question_does_not_bury_decision_or_commit() {
+    let root = repo();
+    let pkg = get_context(&root, "why WebSockets", 3000).unwrap();
+    let pos = |kind: &str| {
+        pkg.items
+            .iter()
+            .position(|item| item.kind.as_deref() == Some(kind))
+    };
+    let code = pkg
+        .items
+        .iter()
+        .position(|item| item.path == "src/auth/session.ts")
+        .expect("code span");
+    let decision = pos("decision").expect("decision span");
+    let commit = pos("commit").expect("commit span");
+    assert!(
+        decision < code,
+        "ADR was pushed behind the comment-only code span: {:?}",
+        paths_of(&pkg)
+    );
+    assert!(
+        commit < code,
+        "commit was pushed behind the comment-only code span: {:?}",
+        paths_of(&pkg)
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn paths_of(pkg: &engram::types::ContextPackage) -> Vec<&str> {
+    pkg.items.iter().map(|item| item.path.as_str()).collect()
+}
+
+#[test]
 fn exact_symbol_outranks_weak_commit() {
     let root = repo();
     let pkg = get_context(&root, "createSession", 3000).unwrap();

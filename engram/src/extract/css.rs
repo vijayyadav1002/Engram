@@ -30,9 +30,7 @@ pub fn extract(source: &str) -> Extraction {
         .collect();
 
     let in_url = |start: usize, end: usize| -> bool {
-        url_spans
-            .iter()
-            .any(|&(us, ue)| start >= us && end <= ue)
+        url_spans.iter().any(|&(us, ue)| start >= us && end <= ue)
     };
 
     let line_of = |byte: usize| -> u32 {

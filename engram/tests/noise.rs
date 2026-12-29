@@ -41,7 +41,8 @@ fn first_index(ps: &[String], path: &str) -> Option<usize> {
     ps.iter().position(|p| p == path)
 }
 
-const GEN_BODY: &str = "export function loadInventory(id) {\n  // inventory lookup\n  return id\n}\n";
+const GEN_BODY: &str =
+    "export function loadInventory(id) {\n  // inventory lookup\n  return id\n}\n";
 
 #[test]
 fn generated_files_rank_after_source_but_stay_indexed() {
@@ -63,7 +64,8 @@ fn generated_files_rank_after_source_but_stay_indexed() {
         "svc/header_only.ts",
         "svc/header_auto.py",
     ] {
-        let gi = first_index(&ps, g).unwrap_or_else(|| panic!("{g} should stay indexed and retrievable: {ps:?}"));
+        let gi = first_index(&ps, g)
+            .unwrap_or_else(|| panic!("{g} should stay indexed and retrievable: {ps:?}"));
         assert!(src < gi, "generated {g} ranked above source: {ps:?}");
     }
 }
@@ -79,7 +81,11 @@ fn tests_and_fixtures_rank_below_source() {
     let pkg = get_context(&root, "charge invoice", 3000).unwrap();
     let ps = paths(&pkg);
     let src = first_index(&ps, "src/billing.py").expect("source present");
-    for t in ["tests/test_billing.py", "tests/fixtures/invoices.py", "web/billing.spec.ts"] {
+    for t in [
+        "tests/test_billing.py",
+        "tests/fixtures/invoices.py",
+        "web/billing.spec.ts",
+    ] {
         if let Some(i) = first_index(&ps, t) {
             assert!(src < i, "test file {t} ranked above source: {ps:?}");
         }
@@ -89,8 +95,14 @@ fn tests_and_fixtures_rank_below_source() {
 #[test]
 fn tests_are_not_demoted_when_query_mentions_tests() {
     let root = repo(&[
-        ("src/billing.py", "def charge_invoice(invoice):\n    # charge the invoice\n    return invoice\n"),
-        ("tests/test_billing.py", "def test_charge_invoice():\n    # charge the invoice\n    return 1\n"),
+        (
+            "src/billing.py",
+            "def charge_invoice(invoice):\n    # charge the invoice\n    return invoice\n",
+        ),
+        (
+            "tests/test_billing.py",
+            "def test_charge_invoice():\n    # charge the invoice\n    return 1\n",
+        ),
     ]);
     let pkg = get_context(&root, "charge invoice tests", 3000).unwrap();
     let ps = paths(&pkg);
@@ -102,12 +114,22 @@ fn tests_are_not_demoted_when_query_mentions_tests() {
 #[test]
 fn test_file_named_directly_is_not_demoted() {
     let root = repo(&[
-        ("src/billing.py", "def charge_invoice(invoice):\n    # charge the invoice\n    return invoice\n"),
-        ("tests/test_billing.py", "def test_charge_invoice():\n    # charge the invoice\n    return 1\n"),
+        (
+            "src/billing.py",
+            "def charge_invoice(invoice):\n    # charge the invoice\n    return invoice\n",
+        ),
+        (
+            "tests/test_billing.py",
+            "def test_charge_invoice():\n    # charge the invoice\n    return 1\n",
+        ),
     ]);
     let pkg = get_context(&root, "test_billing charge invoice", 3000).unwrap();
     let ps = paths(&pkg);
-    assert_eq!(ps.first().map(String::as_str), Some("tests/test_billing.py"), "{ps:?}");
+    assert_eq!(
+        ps.first().map(String::as_str),
+        Some("tests/test_billing.py"),
+        "{ps:?}"
+    );
 }
 
 #[test]
@@ -125,24 +147,47 @@ fn one_file_cannot_fill_the_package() {
     let pkg = get_context(&root, "shipment tracking", 100000).unwrap();
     let ps = paths(&pkg);
     let big_count = ps.iter().filter(|p| *p == "src/big.py").count();
-    assert!(big_count <= 3, "one file contributed {big_count} items: {ps:?}");
+    assert!(
+        big_count <= 3,
+        "one file contributed {big_count} items: {ps:?}"
+    );
     assert!(ps.iter().any(|p| p == "src/small.py"), "{ps:?}");
 }
 
 #[test]
 fn explicit_symbol_search_finds_generated_and_test_symbols() {
     let root = repo(&[
-        ("src/client/api.gen.ts", "export function GeneratedLookup(id) {\n  return id\n}\n"),
-        ("tests/test_widgets.py", "def test_widget_symbol():\n    return 1\n"),
+        (
+            "src/client/api.gen.ts",
+            "export function GeneratedLookup(id) {\n  return id\n}\n",
+        ),
+        (
+            "tests/test_widgets.py",
+            "def test_widget_symbol():\n    return 1\n",
+        ),
     ]);
     let generated = search_symbols(&root, "GeneratedLookup", 20).unwrap();
-    assert!(generated.iter().any(|h| h.path == "src/client/api.gen.ts"), "{generated:?}");
+    assert!(
+        generated.iter().any(|h| h.path == "src/client/api.gen.ts"),
+        "{generated:?}"
+    );
     let tests = search_symbols(&root, "test_widget_symbol", 20).unwrap();
-    assert!(tests.iter().any(|h| h.path == "tests/test_widgets.py"), "{tests:?}");
+    assert!(
+        tests.iter().any(|h| h.path == "tests/test_widgets.py"),
+        "{tests:?}"
+    );
 
     // get_context for the symbol by name still returns it even though the file is generated or a test.
     let pkg = get_context(&root, "GeneratedLookup", 3000).unwrap();
-    assert!(paths(&pkg).iter().any(|p| p == "src/client/api.gen.ts"), "{:?}", paths(&pkg));
+    assert!(
+        paths(&pkg).iter().any(|p| p == "src/client/api.gen.ts"),
+        "{:?}",
+        paths(&pkg)
+    );
     let pkg = get_context(&root, "test_widget_symbol", 3000).unwrap();
-    assert!(paths(&pkg).iter().any(|p| p == "tests/test_widgets.py"), "{:?}", paths(&pkg));
+    assert!(
+        paths(&pkg).iter().any(|p| p == "tests/test_widgets.py"),
+        "{:?}",
+        paths(&pkg)
+    );
 }

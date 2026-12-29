@@ -28,27 +28,123 @@ const FTS_SPAN_LINES: u32 = 40;
 pub struct QueryPlan {
     pub symbol_terms: Vec<String>,
     pub fts_query: String,
+    /// Common words left out of the strict query. They add a small score when
+    /// a span also matches a distinctive term. Empty when they are the whole
+    /// query, so that query is searched at full weight.
+    pub common_terms: Vec<String>,
     pub path_hints: Vec<String>,
 }
 
 const STOPWORDS: &[&str] = &[
-    "the", "a", "an", "is", "in", "for", "of", "where", "how", "what",
+    "the",
+    "a",
+    "an",
+    "is",
+    "in",
+    "for",
+    "of",
+    "where",
+    "how",
+    "what",
     // Common English question and function words. Left in, these become
     // required AND terms and plain-English questions match nothing.
-    "are", "was", "were", "be", "been", "being", "am", "do", "does", "did", "done",
-    "when", "which", "who", "whom", "whose", "why", "can", "could", "should",
-    "would", "will", "shall", "may", "might", "must", "have", "has", "had",
-    "and", "or", "but", "if", "then", "than", "so", "to", "from", "by", "with",
-    "at", "on", "as", "into", "about", "it", "its", "this", "that", "these",
-    "those", "there", "here", "not", "i", "we", "you", "they", "my", "our",
-    "your", "me", "us", "any", "some", "all", "get", "work", "works", "happen",
+    "are",
+    "was",
+    "were",
+    "be",
+    "been",
+    "being",
+    "am",
+    "do",
+    "does",
+    "did",
+    "done",
+    "when",
+    "which",
+    "who",
+    "whom",
+    "whose",
+    "why",
+    "can",
+    "could",
+    "should",
+    "would",
+    "will",
+    "shall",
+    "may",
+    "might",
+    "must",
+    "have",
+    "has",
+    "had",
+    "and",
+    "or",
+    "but",
+    "if",
+    "then",
+    "than",
+    "so",
+    "to",
+    "from",
+    "by",
+    "with",
+    "at",
+    "on",
+    "as",
+    "into",
+    "about",
+    "it",
+    "its",
+    "this",
+    "that",
+    "these",
+    "those",
+    "there",
+    "here",
+    "not",
+    "i",
+    "we",
+    "you",
+    "they",
+    "my",
+    "our",
+    "your",
+    "me",
+    "us",
+    "any",
+    "some",
+    "all",
+    "get",
+    "work",
+    "works",
+    "happen",
     "happens",
-    // Instruction words in "Name the file" questions. Left in, "Name" is an
-    // exact symbol hit on package.json and crowds out the code.
-    "name", "names", "file", "files", "function", "functions", "method", "methods",
-    "code", "application", "repository", "used", "using", "still", "current", "new",
-    // Too common to name a file or to require in an AND query.
-    "user", "users",
+    // Instruction words that are not domain nouns. "names" stays here;
+    // "name" is a common word and is down-weighted instead of deleted.
+    "names",
+    "files",
+    "functions",
+    "method",
+    "methods",
+    "used",
+    "using",
+    "still",
+];
+
+/// Domain words that show up in almost every repository. They stay in the
+/// query, but they are not required AND terms when a rarer word is present,
+/// and a sentence-initial one ("Name the file") is not an exact symbol.
+const COMMON_WORDS: &[&str] = &[
+    "user",
+    "users",
+    "new",
+    "name",
+    "file",
+    "function",
+    "code",
+    "current",
+    "application",
+    "repository",
 ];
 
 /// When the strict AND query returns fewer than this many files, OR results
@@ -61,13 +157,20 @@ pub fn plan_query(query: &str) -> QueryPlan {
     let mut symbol_terms = Vec::new();
     let mut path_hints = Vec::new();
     let mut fts_parts = Vec::new();
+    let mut common_parts = Vec::new();
+    let mut dropped = Vec::new();
 
     let (quoted, rest) = extract_quoted(query);
     for q in quoted {
         push_unique(&mut symbol_terms, q);
     }
 
+    // A capitalized common word that opens a sentence ("Name the file") is an
+    // instruction. The same word later ("the User model") is an identifier.
+    let mut sentence_start = true;
     for raw in rest.split_whitespace() {
+        let initial = sentence_start;
+        sentence_start = raw.ends_with(['.', '?', '!']);
         let token = trim_token(raw);
         if token.is_empty() {
             continue;
@@ -75,8 +178,12 @@ pub fn plan_query(query: &str) -> QueryPlan {
         if is_path_hint(&token) {
             push_unique(&mut path_hints, token);
         } else if is_stopword(&token) {
-            // Before symbol detection, so a capitalized "Name" or "Where"
-            // stays an instruction word instead of an exact symbol.
+            push_unique(&mut dropped, token);
+        } else if is_common_word(&token) {
+            if is_symbol_term(&token) && !initial {
+                push_unique(&mut symbol_terms, token.clone());
+            }
+            push_unique(&mut common_parts, token);
         } else if is_symbol_term(&token) {
             push_unique(&mut symbol_terms, token);
         } else {
@@ -84,9 +191,26 @@ pub fn plan_query(query: &str) -> QueryPlan {
         }
     }
 
+    // Filtering must not erase the query. A question that is only common
+    // words ("user", "how do I get all users?") searches those words at full
+    // weight. A question that is only function words keeps those too.
+    if symbol_terms.is_empty() && fts_parts.is_empty() {
+        if common_parts.is_empty() {
+            fts_parts.append(&mut dropped);
+        } else {
+            for token in common_parts.drain(..) {
+                if is_symbol_term(&token) {
+                    push_unique(&mut symbol_terms, token.clone());
+                }
+                fts_parts.push(token);
+            }
+        }
+    }
+
     QueryPlan {
         symbol_terms,
         fts_query: fts_parts.join(" "),
+        common_terms: common_parts,
         path_hints,
     }
 }
@@ -340,8 +464,7 @@ pub fn get_context_with(
                 continue;
             }
             let fts_norm = 1.0 / (1.0 + idx as f64);
-            let mut rescued =
-                fts_spans_for_hit(&store, hit, fts_norm, &plan, &qtokens, &[])?;
+            let mut rescued = fts_spans_for_hit(&store, hit, fts_norm, &plan, &qtokens, &[])?;
             if or_paths.contains(&hit.path) {
                 for s in &mut rescued {
                     s.why.insert("fts_or".into());
@@ -440,12 +563,27 @@ pub fn get_context_with(
         included,
     };
     attach_palace(&mut pkg, root, query, budget_tokens, &opts, &neighbor_edges);
-    // Commits sort with source and used to fill the budget before the code
-    // that answers the question. Keep two, after the code.
-    pin_code_ahead_of_commits(&mut pkg.items);
-    // The span that contains the question's words has to survive the budget
-    // trim. Exact symbol hits stay in front of it.
-    pin_best_coverage(&mut pkg.items, root, query, &plan);
+    if is_why_or_history(query) {
+        // Commits and ADRs answer a why question. Do not move code in front
+        // of them. Still pin code that already ranks ahead, so the budget
+        // keeps the explanation.
+        let split = pkg
+            .items
+            .iter()
+            .position(is_history_item)
+            .unwrap_or(pkg.items.len());
+        let mut head: Vec<_> = pkg.items.drain(..split).collect();
+        pin_best_coverage(&mut head, root, query, &plan);
+        head.append(&mut pkg.items);
+        pkg.items = head;
+    } else {
+        // Commits sort with source and used to fill the budget before the code
+        // that answers the question. Keep two, after the code.
+        pin_code_ahead_of_commits(&mut pkg.items);
+        // The span that contains the question's words has to survive the budget
+        // trim. Exact symbol hits stay in front of it.
+        pin_best_coverage(&mut pkg.items, root, query, &plan);
+    }
     fit_output_budget(&mut pkg, budget_tokens, opts.format, &neighbor_edges);
     Ok(pkg)
 }
@@ -470,8 +608,6 @@ fn set_used_tokens(pkg: &mut ContextPackage, format: crate::render::OutputFormat
     }
 }
 
-/// Drop lowest-ranked items from the end until the rendered output fits the
-/// budget, then record the rendered size as used_tokens.
 /// Keep at most two commit spans, and put them after code so a budget trim
 /// drops commit messages before the span that answers the question.
 fn pin_code_ahead_of_commits(items: &mut Vec<ContextItem>) {
@@ -544,9 +680,9 @@ fn pin_best_coverage(items: &mut Vec<ContextItem>, root: &Path, query: &str, pla
     let head = &items[exact_end];
     if is_test_or_fixture(&head.path) {
         let stem = file_stem(&head.path);
-        let named = query.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| {
-            !is_stopword(w) && w.eq_ignore_ascii_case(stem)
-        });
+        let named = query
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| !is_stopword(w) && w.eq_ignore_ascii_case(stem));
         if named || query_mentions_tests(query) {
             return;
         }
@@ -565,7 +701,10 @@ fn pin_best_coverage(items: &mut Vec<ContextItem>, root: &Path, query: &str, pla
             continue;
         }
         let len = item.end_line.saturating_sub(item.start_line);
-        if let Some(existing) = best_by_path.iter_mut().find(|(_, _, _, path)| path == &item.path) {
+        if let Some(existing) = best_by_path
+            .iter_mut()
+            .find(|(_, _, _, path)| path == &item.path)
+        {
             let better = score > existing.1 || (score == existing.1 && len < existing.2);
             if better {
                 existing.0 = i;
@@ -592,12 +731,17 @@ fn pin_best_coverage(items: &mut Vec<ContextItem>, root: &Path, query: &str, pla
         taken.push((idx, items.remove(idx)));
     }
     for (offset, original) in picks.iter().enumerate() {
-        let pos = taken.iter().position(|(i, _)| i == original).expect("picked");
+        let pos = taken
+            .iter()
+            .position(|(i, _)| i == original)
+            .expect("picked");
         let (_, item) = taken.remove(pos);
         items.insert(exact_end + offset, item);
     }
 }
 
+/// Drop lowest-ranked items from the end until the rendered output fits the
+/// budget, then record the rendered size as used_tokens.
 fn fit_output_budget(
     pkg: &mut ContextPackage,
     budget_tokens: u32,
@@ -795,7 +939,8 @@ fn fts_spans_for_hit(
             alias_hits: 0,
             score: 0.0,
             prequoted: None,
-            noise: 0, term_hits: 0,
+            noise: 0,
+            term_hits: 0,
         });
     }
     Ok(out)
@@ -824,6 +969,27 @@ fn is_ident(token: &str) -> bool {
 
 fn is_stopword(token: &str) -> bool {
     STOPWORDS.iter().any(|w| token.eq_ignore_ascii_case(w))
+}
+
+fn is_common_word(token: &str) -> bool {
+    COMMON_WORDS.iter().any(|w| token.eq_ignore_ascii_case(w))
+}
+
+/// Why and history questions are answered by commits and ADRs as well as code.
+fn is_why_or_history(query: &str) -> bool {
+    query.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "why" | "history" | "historical" | "decision" | "decisions" | "decided" | "rationale"
+        )
+    })
+}
+
+fn is_history_item(item: &ContextItem) -> bool {
+    item.path.starts_with("git://")
+        || item.kind.as_deref() == Some("commit")
+        || item.kind.as_deref() == Some("decision")
+        || crate::extract::markdown::is_adr_path(&item.path)
 }
 
 fn push_unique(out: &mut Vec<String>, item: String) {
@@ -1050,10 +1216,7 @@ fn fts_phrase(term: &str) -> String {
 
 /// Returns the hits in rank order (strict hits first, then OR fallback hits)
 /// and the set of paths that only matched through the OR fallback.
-fn collect_fts(
-    store: &Store,
-    plan: &QueryPlan,
-) -> Result<(Vec<FtsHit>, HashSet<String>), Error> {
+fn collect_fts(store: &Store, plan: &QueryPlan) -> Result<(Vec<FtsHit>, HashSet<String>), Error> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut or_paths = HashSet::new();
@@ -1418,7 +1581,8 @@ fn collect_commits(
             alias_hits: 0,
             score: 0.0,
             prequoted: Some(prequoted),
-            noise: 0, term_hits: 0,
+            noise: 0,
+            term_hits: 0,
         });
     }
     Ok((spans, ids, commits_considered))
@@ -1457,7 +1621,8 @@ fn span_from_symbol(h: &SymbolHit, why: BTreeSet<String>) -> SpanCand {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
-        noise: 0, term_hits: 0,
+        noise: 0,
+        term_hits: 0,
     }
 }
 
@@ -1717,14 +1882,12 @@ fn is_test_or_fixture(path: &str) -> bool {
 }
 
 fn query_mentions_tests(query: &str) -> bool {
-    query
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|w| {
-            matches!(
-                w.to_ascii_lowercase().as_str(),
-                "test" | "tests" | "testing" | "spec" | "specs" | "fixture" | "fixtures"
-            )
-        })
+    query.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| {
+        matches!(
+            w.to_ascii_lowercase().as_str(),
+            "test" | "tests" | "testing" | "spec" | "specs" | "fixture" | "fixtures"
+        )
+    })
 }
 
 /// True when the query names this file (path or file stem) or one of its symbols.
@@ -1767,9 +1930,17 @@ fn query_names_file_or_symbol(span: &SpanCand, query: &str, plan: &QueryPlan) ->
 fn classify_noise(spans: &mut [SpanCand], root: &Path, query: &str) {
     let plan = plan_query(query);
     let mentions_tests = query_mentions_tests(query);
+    let history = is_why_or_history(query);
     let mut generated_cache: HashMap<String, bool> = HashMap::new();
     for s in spans.iter_mut() {
         if s.path.starts_with("git://") {
+            s.noise = NOISE_SOURCE;
+            continue;
+        }
+        if history
+            && (s.kind.as_deref() == Some("decision")
+                || crate::extract::markdown::is_adr_path(&s.path))
+        {
             s.noise = NOISE_SOURCE;
             continue;
         }
@@ -1833,7 +2004,12 @@ fn cmp_score_desc(a: &SpanCand, b: &SpanCand) -> std::cmp::Ordering {
 fn coverage_terms(plan: &QueryPlan) -> Vec<String> {
     let mut terms = Vec::new();
     let fts_words: Vec<&str> = plan.fts_query.split_whitespace().collect();
-    for raw in plan.symbol_terms.iter().map(String::as_str).chain(fts_words) {
+    for raw in plan
+        .symbol_terms
+        .iter()
+        .map(String::as_str)
+        .chain(fts_words)
+    {
         let token = raw.to_ascii_lowercase();
         if token.len() >= 4 && !is_stopword(&token) {
             push_unique(&mut terms, token);
@@ -1880,7 +2056,11 @@ fn line_slice(text: &str, start: u32, end: u32) -> String {
         .join("\n")
 }
 
-fn span_words(span: &SpanCand, files: &mut HashMap<String, String>, root: &Path) -> HashSet<String> {
+fn span_words(
+    span: &SpanCand,
+    files: &mut HashMap<String, String>,
+    root: &Path,
+) -> HashSet<String> {
     if span.path.starts_with("git://") {
         return words_in(span.prequoted.as_deref().unwrap_or(""));
     }
@@ -1888,7 +2068,11 @@ fn span_words(span: &SpanCand, files: &mut HashMap<String, String>, root: &Path)
         let text = std::fs::read_to_string(root.join(&span.path)).unwrap_or_default();
         files.insert(span.path.clone(), text);
     }
-    let mut words = words_in(&line_slice(&files[&span.path], span.start_line, span.end_line));
+    let mut words = words_in(&line_slice(
+        &files[&span.path],
+        span.start_line,
+        span.end_line,
+    ));
     if let Some(name) = &span.symbol {
         words.extend(words_in(name));
     }
@@ -1909,7 +2093,63 @@ fn annotate_coverage(spans: &mut [SpanCand], root: &Path, plan: &QueryPlan) {
             .iter()
             .filter(|stems_of_term| stems_of_term.iter().any(|s| stems.contains(s)))
             .count() as u32;
+        // Common words are not required matches. A span that also contains
+        // them sorts a little higher, and cannot pass a span with one more
+        // real term (those are worth 3 in the sort key).
+        if !plan.common_terms.is_empty() {
+            let body = if span.path.starts_with("git://") {
+                span.prequoted.clone().unwrap_or_default()
+            } else {
+                line_slice(
+                    files.get(&span.path).map(String::as_str).unwrap_or(""),
+                    span.start_line,
+                    span.end_line,
+                )
+            };
+            let raw = match &span.symbol {
+                Some(name) => raw_tokens(&format!("{body}\n{name}")),
+                None => raw_tokens(&body),
+            };
+            let hits = plan
+                .common_terms
+                .iter()
+                .filter(|term| raw_has_term(&raw, term))
+                .count();
+            span.score += 0.2 * hits as f64;
+        }
     }
+}
+
+fn raw_tokens(text: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            set.insert(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        set.insert(cur);
+    }
+    set
+}
+
+/// `users` matches `user`, and `user` matches `users`.
+fn raw_has_term(words: &HashSet<String>, term: &str) -> bool {
+    let term = term.to_ascii_lowercase();
+    if words.contains(&term) {
+        return true;
+    }
+    let stem = term
+        .strip_suffix('s')
+        .filter(|stem| stem.len() >= 3 && !term.ends_with("ss"))
+        .unwrap_or(term.as_str());
+    words.iter().any(|word| {
+        word == stem
+            || (word.len() == stem.len() + 1 && word.starts_with(stem) && word.ends_with('s'))
+    })
 }
 
 /// Inflections of one word: the word itself, a trailing plural, and -ed/-ing.
@@ -2487,6 +2727,74 @@ fn plan_extracts_quotes_camel_paths() {
 }
 
 #[test]
+fn common_words_stay_in_the_plan_and_the_query_is_never_empty() {
+    let user = plan_query("user");
+    assert!(
+        user.fts_query.eq_ignore_ascii_case("user"),
+        "a one-word query must survive filtering: {user:?}"
+    );
+    assert!(
+        user.common_terms.is_empty(),
+        "the only word is the query, not a down-weighted extra: {user:?}"
+    );
+
+    let users = plan_query("how do I get all users?");
+    assert!(
+        users.fts_query.to_ascii_lowercase().contains("users"),
+        "users must not be filtered away: {users:?}"
+    );
+    assert!(
+        !users.symbol_terms.is_empty() || !users.fts_query.trim().is_empty(),
+        "query became empty: {users:?}"
+    );
+
+    let model = plan_query("Where is the User model?");
+    assert!(
+        model.symbol_terms.iter().any(|term| term == "User"),
+        "User is an identifier, not an instruction: {model:?}"
+    );
+    assert!(
+        model.fts_query.to_ascii_lowercase().contains("model"),
+        "model stays a search term: {model:?}"
+    );
+
+    let named = plan_query(
+        "How are user passwords hashed? Name the file and the algorithm used for new passwords.",
+    );
+    assert!(
+        !named
+            .symbol_terms
+            .iter()
+            .any(|term| term.eq_ignore_ascii_case("name")),
+        "sentence-initial Name is not a symbol: {named:?}"
+    );
+    assert!(
+        !named.fts_query.split_whitespace().any(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "name" | "file" | "new" | "user"
+            )
+        }),
+        "common words are not required AND terms: {named:?}"
+    );
+    assert!(
+        named
+            .common_terms
+            .iter()
+            .any(|term| term.eq_ignore_ascii_case("user")),
+        "user is down-weighted, not deleted: {named:?}"
+    );
+
+    for query in ["how", "the", "where is"] {
+        let plan = plan_query(query);
+        assert!(
+            !plan.symbol_terms.is_empty() || !plan.fts_query.trim().is_empty(),
+            "{query:?} became empty: {plan:?}"
+        );
+    }
+}
+
+#[test]
 fn plan_trash_retention_is_fts_not_path_hint() {
     let p = plan_query("how does trash soft-delete work?");
     assert!(
@@ -2533,7 +2841,8 @@ fn rescore_path_basename_beats_fts_only() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
-        noise: 0, term_hits: 0,
+        noise: 0,
+        term_hits: 0,
     };
     let mut ui = SpanCand {
         path: "RemoveTagsDialog.tsx".into(),
@@ -2552,7 +2861,8 @@ fn rescore_path_basename_beats_fts_only() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
-        noise: 0, term_hits: 0,
+        noise: 0,
+        term_hits: 0,
     };
     let hints: Vec<String> = vec![];
     let top = HashSet::new();
@@ -2583,7 +2893,8 @@ fn span_matches_query_uses_stem_or_symbol() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
-        noise: 0, term_hits: 0,
+        noise: 0,
+        term_hits: 0,
     };
     let tokens = vec!["trash".into()];
     assert!(!span_matches_query(&span, &tokens));

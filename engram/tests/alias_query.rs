@@ -69,9 +69,9 @@ fn alias_probe_ignores_substring_lookalikes() {
 #[test]
 fn alias_hit_survives_a_tiny_budget() {
     let root = lookalike_repo();
-    // Budgets are counted against the rendered digest. The header is about 15
-    // tokens and the stop line is about 20, so a single symbol needs 80.
-    for budget in [80, 120] {
+    // Budgets are counted against the rendered digest. One alias span renders
+    // at 81 tokens, so 80 drops it.
+    for budget in [84, 120] {
         let pkg = get_context(&root, "where is authentication handled?", budget).unwrap();
         assert!(
             symbols(&pkg).contains(&"verifyToken"),
