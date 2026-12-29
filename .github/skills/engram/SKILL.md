@@ -8,12 +8,13 @@ description: Use for repository questions about why something was done, history,
 Routing:
 
 - Known identifier, file name, or error string: use grep or LSP directly.
-- Why something was done, history, decisions, or an open-ended question about an unfamiliar area: call Engram first. Use MCP `get_context` if connected, otherwise from the repository root:
+- Why something was done, history, decisions, or an open-ended question about an unfamiliar area: call `engram__get_context` once, with `query` set to the question. Do not search for the tool and do not also run the CLI. Otherwise from the repository root:
 
 ```bash
 engram get-context "<question>" --budget 2000
 ```
 
+- If those spans state the mechanism, answer from them and stop. Do not grep that question or re-read those files.
 - If Engram returns nothing useful, do not retry with several rewordings. Fall back to normal search.
 
 This applies whether or not MCP servers are configured.

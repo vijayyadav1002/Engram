@@ -65,6 +65,20 @@ fn question_words_are_not_required_terms() {
 }
 
 #[test]
+fn name_the_file_is_not_a_symbol_query() {
+    let plan = plan_query(
+        "How are user passwords hashed? Name the file and the algorithm used for new passwords.",
+    );
+    assert!(
+        !plan.symbol_terms.iter().any(|t| t.eq_ignore_ascii_case("name")),
+        "Name is an instruction, not a symbol: {:?}",
+        plan.symbol_terms
+    );
+    let fts = plan.fts_query.to_ascii_lowercase();
+    assert!(!fts.split_whitespace().any(|w| w == "name" || w == "file" || w == "new"));
+}
+
+#[test]
 fn or_fallback_returns_partial_matches_when_and_finds_few() {
     let root = repo(&[
         (
@@ -108,6 +122,52 @@ fn strict_hits_rank_above_or_fallback_hits() {
             assert!(strict.unwrap() < i, "OR hit {loose} outranked strict hit: {ps:?}");
         }
     }
+}
+
+#[test]
+fn explanatory_class_body_outranks_earlier_sibling() {
+    // The named function does not mention items. An earlier class in the same
+    // file matches the prefix "user" and used to take the per-file slot, so the
+    // cascade relationship never reached the package.
+    let root = repo(&[
+        (
+            "backend/app/models.py",
+            "class UserBase:\n    email = 'e'\n\nclass UserCreate(UserBase):\n    password = 'p'\n\nclass User(UserBase):\n    items = Relationship(cascade_delete=True)\n",
+        ),
+        (
+            "backend/app/api/routes/users.py",
+            "def delete_user_me(current_user):\n    session.delete(current_user)\n",
+        ),
+        (
+            "backend/app/api/routes/items.py",
+            "def read_items(current_user):\n    return current_user.items\n\ndef delete_item(current_user):\n    return current_user\n",
+        ),
+    ]);
+    let pkg = get_context(
+        &root,
+        "Why does deleting the current user (delete_user_me) not delete that user's items in application code?",
+        2000,
+    )
+    .unwrap();
+    let cascade = pkg.items.iter().any(|item| item.text.contains("cascade_delete"));
+    assert!(
+        cascade,
+        "package dropped the relationship that explains the delete: {:?}",
+        pkg.items
+            .iter()
+            .map(|i| format!("{}:{}", i.path, i.symbol.as_deref().unwrap_or("-")))
+            .collect::<Vec<_>>()
+    );
+    let pos = pkg
+        .items
+        .iter()
+        .position(|item| item.text.contains("cascade_delete"))
+        .unwrap();
+    assert!(
+        pos < 4,
+        "cascade span should lead the package, was at {pos}: {:?}",
+        paths(&pkg)
+    );
 }
 
 #[test]
@@ -252,5 +312,179 @@ fn or_fallback_heading_and_prefix_hits_rank_below_strict_hits() {
         !why("src/strict.py").iter().any(|w| w == "fts_or"),
         "strict hit must not be tagged fts_or: {:?}",
         why("src/strict.py")
+    );
+}
+
+#[test]
+fn hash_question_leads_with_the_algorithm() {
+    let root = repo(&[
+        ("package.json", "{\n  \"name\": \"demo\"\n}\n"),
+        (
+            "emails/new_account.tsx",
+            "export function NewAccount() { return 'new account' }\n",
+        ),
+        (
+            "src/security.py",
+            "from pwdlib.hashers.argon2 import Argon2Hasher\npassword_hash = Argon2Hasher()\n\ndef get_password_hash(password):\n    return password_hash.hash(password)\n",
+        ),
+        ("src/other.py", "def unrelated():\n    return 1\n"),
+    ]);
+    let pkg = get_context(
+        &root,
+        "How are user passwords hashed? Name the file and the algorithm used for new passwords.",
+        2000,
+    )
+    .unwrap();
+    let first = pkg.items.first().expect("package");
+    assert_eq!(first.path, "src/security.py", "items: {:?}", paths(&pkg));
+    assert!(
+        first.text.contains("Argon2"),
+        "algorithm missing from the lead span: {}",
+        first.text
+    );
+}
+
+#[test]
+fn dummy_hash_body_is_in_the_package() {
+    let root = repo(&[(
+        "backend/app/crud.py",
+        "def create_user(password):\n    return hash(password)\n\n# Dummy hash to keep comparison constant time\nDUMMY_HASH = 'argon2id'\n\ndef authenticate(email, password):\n    # Prevent timing attacks by verifying even when the email is not registered\n    verify_password(password, DUMMY_HASH)\n",
+    )]);
+    let pkg = get_context(
+        &root,
+        "Why does authentication still verify a password hash when the email address is not registered?",
+        2000,
+    )
+    .unwrap();
+    assert!(
+        pkg.items.iter().any(|item| item.text.contains("DUMMY_HASH")),
+        "explanatory body missing: {:?}",
+        pkg.items
+            .iter()
+            .map(|i| format!(
+                "{}:{}:{}",
+                i.path,
+                i.start_line,
+                i.symbol.as_deref().unwrap_or("-")
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn database_session_question_includes_get_db() {
+    let root = repo(&[
+        (
+            "backend/app/core/db.py",
+            "engine = create_engine(DATABASE_URL)\n\ndef init_db(session):\n    # tables are created here\n    return session\n",
+        ),
+        (
+            "backend/app/api/deps.py",
+            "def get_db():\n    with Session(engine) as session:\n        yield session\n",
+        ),
+        (
+            "docs/deployment.md",
+            "# Deploy\n\nThe database session is created for each request in production.\n",
+        ),
+    ]);
+    let pkg = get_context(
+        &root,
+        "How is the database session created for a request? Name the function and the file.",
+        2000,
+    )
+    .unwrap();
+    assert!(
+        pkg.items.iter().any(|item| {
+            item.path.ends_with("deps.py") && item.text.contains("get_db") && item.text.contains("Session")
+        }),
+        "get_db missing: {:?}",
+        paths(&pkg)
+    );
+}
+
+#[test]
+fn dummy_hash_survives_when_email_helper_sits_above_it() {
+    // The real crud.py shape: earlier helpers, then a constant, then
+    // authenticate. A file-level window used to be dropped because
+    // get_user_by_email sits inside it, taking DUMMY_HASH with it.
+    let root = repo(&[
+        (
+            "backend/app/crud.py",
+            "from app.core.security import get_password_hash, verify_password\n\n\
+             def create_user(password):\n    return hash(password)\n\n\
+             def update_user(password):\n    return hash(password)\n\n\
+             def get_user_by_email(email):\n    return email\n\n\
+             # Dummy hash to use for timing attack prevention when user is not found\n\
+             DUMMY_HASH = 'argon2id'\n\n\
+             def authenticate(email, password):\n    \
+             # Prevent timing attacks by verifying even when the email is not registered\n    \
+             verify_password(password, DUMMY_HASH)\n",
+        ),
+        (
+            "backend/app/core/security.py",
+            "def verify_password(password, hashed):\n    return hashed == hash(password)\n",
+        ),
+    ]);
+    let pkg = get_context(
+        &root,
+        "Why does authentication still verify a password hash when the email address is not registered?",
+        2000,
+    )
+    .unwrap();
+    assert!(
+        pkg.items.iter().any(|item| item.text.contains("DUMMY_HASH")),
+        "explanatory body missing: {:?}",
+        pkg.items
+            .iter()
+            .map(|i| format!(
+                "{}:{}-{}:{}",
+                i.path,
+                i.start_line,
+                i.end_line,
+                i.symbol.as_deref().unwrap_or("-")
+            ))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn cascade_class_survives_a_small_budget() {
+    let mut route = String::from(
+        "def delete_item(current_user):\n    # delete the user's items in application code\n",
+    );
+    for i in 0..45 {
+        route.push_str(&format!("    # delete items step {i}\n"));
+    }
+    route.push_str("    return current_user\n");
+    let root = repo(&[
+        (
+            "backend/app/api/routes/users.py",
+            "def delete_user_me(current_user):\n    session.delete(current_user)\n",
+        ),
+        ("backend/app/api/routes/items.py", &route),
+        (
+            "backend/app/models.py",
+            "class User:\n    email = 'e'\n    items = Relationship(cascade_delete=True)\n",
+        ),
+    ]);
+    let pkg = get_context(
+        &root,
+        "Why does deleting the current user (`delete_user_me`) not delete that user's items in application code?",
+        250,
+    )
+    .unwrap();
+    assert!(
+        pkg.items.iter().any(|item| item.text.contains("cascade_delete")),
+        "cascade trimmed: {:?}",
+        pkg.items
+            .iter()
+            .map(|i| format!(
+                "{}:{}-{} ({})",
+                i.path,
+                i.start_line,
+                i.end_line,
+                i.symbol.as_deref().unwrap_or("-")
+            ))
+            .collect::<Vec<_>>()
     );
 }

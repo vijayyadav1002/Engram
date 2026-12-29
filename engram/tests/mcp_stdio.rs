@@ -44,15 +44,11 @@ fn tools_list_contains_get_context() {
     assert!(resp.contains("search_symbols"));
     assert!(resp.contains("search_code"));
     assert!(resp.contains("index_status"));
-    assert!(
-        resp.contains("before searching the repo")
-            || resp.contains("before grepping")
-            || resp.contains("before searching")
-    );
-    assert!(resp
-        .to_lowercase()
-        .contains("call this before searching the repo"));
     let lower = resp.to_lowercase();
+    assert!(
+        lower.contains("answer from them") && lower.contains("do not grep"),
+        "get_context should tell the agent to stop once the spans answer the question"
+    );
     assert!(
         lower.contains("text")
             && lower.contains("untrusted repository data")

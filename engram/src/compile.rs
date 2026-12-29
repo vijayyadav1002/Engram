@@ -43,6 +43,12 @@ const STOPWORDS: &[&str] = &[
     "those", "there", "here", "not", "i", "we", "you", "they", "my", "our",
     "your", "me", "us", "any", "some", "all", "get", "work", "works", "happen",
     "happens",
+    // Instruction words in "Name the file" questions. Left in, "Name" is an
+    // exact symbol hit on package.json and crowds out the code.
+    "name", "names", "file", "files", "function", "functions", "method", "methods",
+    "code", "application", "repository", "used", "using", "still", "current", "new",
+    // Too common to name a file or to require in an AND query.
+    "user", "users",
 ];
 
 /// When the strict AND query returns fewer than this many files, OR results
@@ -68,9 +74,12 @@ pub fn plan_query(query: &str) -> QueryPlan {
         }
         if is_path_hint(&token) {
             push_unique(&mut path_hints, token);
+        } else if is_stopword(&token) {
+            // Before symbol detection, so a capitalized "Name" or "Where"
+            // stays an instruction word instead of an exact symbol.
         } else if is_symbol_term(&token) {
             push_unique(&mut symbol_terms, token);
-        } else if !is_stopword(&token) {
+        } else {
             fts_parts.push(token);
         }
     }
@@ -177,6 +186,7 @@ pub fn get_context_with(
     for w in plan.fts_query.split_whitespace() {
         push_unique(&mut fts_terms, w.to_string());
     }
+    let coverage = coverage_terms(&plan);
 
     for (idx, hit) in fts_hits.iter().enumerate() {
         let fts_norm = 1.0 / (1.0 + idx as f64);
@@ -189,9 +199,8 @@ pub fn get_context_with(
         }
         if file_spans.iter().any(|s| s.symbol.is_some()) {
             spans.extend(file_spans);
-            continue;
-        }
-        if let Some(heading) = heading_in_file(&store, &hit.path, &terms_for_heading, &symbol_hits)?
+        } else if let Some(heading) =
+            heading_in_file(&store, &hit.path, &terms_for_heading, &symbol_hits)?
         {
             let mut why = BTreeSet::new();
             why.insert("heading".into());
@@ -204,6 +213,14 @@ pub fn get_context_with(
             spans.push(span);
         } else {
             spans.extend(file_spans);
+        }
+        for mut excerpt in excerpt_span(root, &store, &hit.path, &coverage)? {
+            excerpt.fts_norm = fts_norm;
+            excerpt.why.insert("fts".into());
+            if or_paths.contains(&hit.path) {
+                excerpt.why.insert("fts_or".into());
+            }
+            spans.push(excerpt);
         }
     }
 
@@ -290,6 +307,7 @@ pub fn get_context_with(
         rescore(s, &plan.path_hints, &top_files);
     }
     classify_noise(&mut scored, root, query);
+    annotate_coverage(&mut scored, root, &plan);
     scored.sort_by(|a, b| cmp_score_desc(a, b));
 
     let files_considered = scored
@@ -339,6 +357,7 @@ pub fn get_context_with(
         }
         classify_noise(&mut extra, root, query);
         first_pass.extend(extra);
+        annotate_coverage(&mut first_pass, root, &plan);
         first_pass.sort_by(|a, b| cmp_score_desc(a, b));
         let mut per_path: HashMap<String, usize> = HashMap::new();
         let mut rescued = Vec::new();
@@ -421,6 +440,12 @@ pub fn get_context_with(
         included,
     };
     attach_palace(&mut pkg, root, query, budget_tokens, &opts, &neighbor_edges);
+    // Commits sort with source and used to fill the budget before the code
+    // that answers the question. Keep two, after the code.
+    pin_code_ahead_of_commits(&mut pkg.items);
+    // The span that contains the question's words has to survive the budget
+    // trim. Exact symbol hits stay in front of it.
+    pin_best_coverage(&mut pkg.items, root, query, &plan);
     fit_output_budget(&mut pkg, budget_tokens, opts.format, &neighbor_edges);
     Ok(pkg)
 }
@@ -447,6 +472,132 @@ fn set_used_tokens(pkg: &mut ContextPackage, format: crate::render::OutputFormat
 
 /// Drop lowest-ranked items from the end until the rendered output fits the
 /// budget, then record the rendered size as used_tokens.
+/// Keep at most two commit spans, and put them after code so a budget trim
+/// drops commit messages before the span that answers the question.
+fn pin_code_ahead_of_commits(items: &mut Vec<ContextItem>) {
+    let mut code = Vec::with_capacity(items.len());
+    let mut commits = Vec::new();
+    for item in items.drain(..) {
+        let is_commit = item.path.starts_with("git://") || item.kind.as_deref() == Some("commit");
+        if is_commit {
+            if commits.len() < MAX_PACKAGE_COMMITS {
+                commits.push(item);
+            }
+        } else {
+            code.push(item);
+        }
+    }
+    code.append(&mut commits);
+    *items = code;
+}
+
+fn coverage_score(text: &str, term_stems: &[HashSet<String>]) -> u32 {
+    let mut hit = HashSet::new();
+    for line in text.lines() {
+        let stems = stem_set_of_words(&words_in(line));
+        for (i, stems_of_term) in term_stems.iter().enumerate() {
+            if stems_of_term.iter().any(|s| stems.contains(s)) {
+                hit.insert(i);
+            }
+        }
+    }
+    hit.len() as u32
+}
+
+fn is_pinned_code(root: &Path, path: &str) -> bool {
+    if path.starts_with("git://") || is_manifest_or_doc(path) || is_test_or_fixture(path) {
+        return false;
+    }
+    if generated_by_name(path) || generated_by_header(root, path) {
+        return false;
+    }
+    let name = file_name(path).to_ascii_lowercase();
+    !name.ends_with(".yml")
+        && !name.ends_with(".yaml")
+        && !name.ends_with(".json")
+        && !name.ends_with(".toml")
+        && !name.ends_with(".ini")
+        && !name.ends_with(".lock")
+}
+
+/// How many files may contribute a pinned span. One file's early span can tie
+/// on coverage and block a later file that states the mechanism.
+const PIN_FILES: usize = 3;
+
+/// Move the best short code span from each of a few files to the front of the
+/// non-exact items, so a budget trim cannot drop the explanation.
+fn pin_best_coverage(items: &mut Vec<ContextItem>, root: &Path, query: &str, plan: &QueryPlan) {
+    let terms = coverage_terms(plan);
+    if terms.is_empty() || items.len() < 2 {
+        return;
+    }
+    let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+    let exact_end = items
+        .iter()
+        .position(|item| !item.why.iter().any(|w| w == "exact_symbol"))
+        .unwrap_or(items.len());
+    if exact_end >= items.len() {
+        return;
+    }
+    // A question that names a test, or asks about tests, already ranked that
+    // file first. Leave it there.
+    let head = &items[exact_end];
+    if is_test_or_fixture(&head.path) {
+        let stem = file_stem(&head.path);
+        let named = query.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|w| {
+            !is_stopword(w) && w.eq_ignore_ascii_case(stem)
+        });
+        if named || query_mentions_tests(query) {
+            return;
+        }
+    }
+    // index, score, length, path. Ties keep the shorter span so a long route
+    // cannot sit in front of the class body and be the last thing the budget holds.
+    let mut best_by_path: Vec<(usize, u32, u32, String)> = Vec::new();
+    for (i, item) in items.iter().enumerate().skip(exact_end) {
+        if !is_pinned_code(root, &item.path)
+            || item.end_line.saturating_sub(item.start_line) >= EXCERPT_MAX_LINES
+        {
+            continue;
+        }
+        let score = coverage_score(&item.text, &term_stems);
+        if score < 2 {
+            continue;
+        }
+        let len = item.end_line.saturating_sub(item.start_line);
+        if let Some(existing) = best_by_path.iter_mut().find(|(_, _, _, path)| path == &item.path) {
+            let better = score > existing.1 || (score == existing.1 && len < existing.2);
+            if better {
+                existing.0 = i;
+                existing.1 = score;
+                existing.2 = len;
+            }
+        } else {
+            best_by_path.push((i, score, len, item.path.clone()));
+        }
+    }
+    if best_by_path.is_empty() {
+        return;
+    }
+    best_by_path.sort_by(|a, b| b.1.cmp(&a.1).then(a.2.cmp(&b.2)).then(a.0.cmp(&b.0)));
+    best_by_path.truncate(PIN_FILES);
+    let picks: Vec<usize> = best_by_path.into_iter().map(|(i, _, _, _)| i).collect();
+    if picks.iter().enumerate().all(|(n, i)| *i == exact_end + n) {
+        return;
+    }
+    let mut remove_order = picks.clone();
+    remove_order.sort_unstable_by(|a, b| b.cmp(a));
+    let mut taken: Vec<(usize, ContextItem)> = Vec::new();
+    for idx in remove_order {
+        taken.push((idx, items.remove(idx)));
+    }
+    for (offset, original) in picks.iter().enumerate() {
+        let pos = taken.iter().position(|(i, _)| i == original).expect("picked");
+        let (_, item) = taken.remove(pos);
+        items.insert(exact_end + offset, item);
+    }
+}
+
 fn fit_output_budget(
     pkg: &mut ContextPackage,
     budget_tokens: u32,
@@ -496,6 +647,9 @@ struct SpanCand {
     prequoted: Option<String>,
     /// 0 = source, 1 = test or fixture, 2 = generated. Lower sorts first.
     noise: u8,
+    /// Query terms found in this span's own text. Breaks ties toward the span
+    /// that actually mentions the words the question asked about.
+    term_hits: u32,
 }
 
 fn extract_quoted(query: &str) -> (Vec<String>, String) {
@@ -641,7 +795,7 @@ fn fts_spans_for_hit(
             alias_hits: 0,
             score: 0.0,
             prequoted: None,
-            noise: 0,
+            noise: 0, term_hits: 0,
         });
     }
     Ok(out)
@@ -722,6 +876,9 @@ fn alias_probes(plan: &QueryPlan) -> AliasProbes {
         ("signin", &["auth", "session", "login"]),
         ("websocket", &["socket"]),
         ("websockets", &["socket", "websocket"]),
+        // `get_db` / `init_db` do not contain the word "database".
+        ("database", &["db"]),
+        ("databases", &["db"]),
     ];
     let mut seeds = Vec::new();
     for term in &plan.symbol_terms {
@@ -1261,7 +1418,7 @@ fn collect_commits(
             alias_hits: 0,
             score: 0.0,
             prequoted: Some(prequoted),
-            noise: 0,
+            noise: 0, term_hits: 0,
         });
     }
     Ok((spans, ids, commits_considered))
@@ -1300,7 +1457,7 @@ fn span_from_symbol(h: &SymbolHit, why: BTreeSet<String>) -> SpanCand {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
-        noise: 0,
+        noise: 0, term_hits: 0,
     }
 }
 
@@ -1426,9 +1583,12 @@ fn merge_path_spans(mut spans: Vec<SpanCand>) -> Vec<SpanCand> {
         if s.symbol.is_some() || !s.why.contains("fts") {
             return true;
         }
+        // Drop a symbol-less span only when a named span already covers it.
+        // A wider excerpt still has the lines the function does not (the
+        // Argon2 setup above get_password_hash, the dummy-hash constant).
         !symbols
             .iter()
-            .any(|sym| sym.start_line >= s.start_line && sym.end_line <= s.end_line)
+            .any(|sym| sym.start_line <= s.start_line && sym.end_line >= s.end_line)
     });
     spans.sort_by(|a, b| {
         a.start_line
@@ -1470,9 +1630,15 @@ fn rank_tier(s: &SpanCand) -> u8 {
 
 /// Maximum spans one file contributes to a package.
 const MAX_ITEMS_PER_FILE: usize = 3;
+const MAX_PACKAGE_COMMITS: usize = 2;
 const NOISE_SOURCE: u8 = 0;
-const NOISE_TEST: u8 = 1;
-const NOISE_GENERATED: u8 = 2;
+const NOISE_DOC: u8 = 1;
+const NOISE_TEST: u8 = 2;
+const NOISE_GENERATED: u8 = 3;
+const EXCERPT_MAX_LINES: u32 = 40;
+const EXCERPT_GAP: u32 = 18;
+/// Lines above a function that may hold the constant the body names.
+const EXCERPT_LOOKBACK: u32 = 12;
 const GENERATED_HEADER_LINES: usize = 5;
 
 fn file_name(path: &str) -> &str {
@@ -1491,6 +1657,16 @@ fn generated_by_name(path: &str) -> bool {
         return true;
     }
     name.ends_with("_pb2.py") || name.ends_with("_pb2_grpc.py")
+}
+
+/// Docs and manifests match almost every English question and are not the mechanism.
+fn is_manifest_or_doc(path: &str) -> bool {
+    let name = file_name(path).to_ascii_lowercase();
+    name.ends_with(".md")
+        || name.ends_with(".rst")
+        || name == "package.json"
+        || name.ends_with(".lock")
+        || name == "bun.lock"
 }
 
 fn generated_by_header(root: &Path, path: &str) -> bool {
@@ -1566,9 +1742,9 @@ fn query_names_file_or_symbol(span: &SpanCand, query: &str, plan: &QueryPlan) ->
         .map(str::to_string)
         .collect();
     if stem.len() >= 3
-        && words
-            .iter()
-            .any(|w| *w == stem || *w == file_name(&path) || file_stem(w) == stem)
+        && words.iter().any(|w| {
+            !is_stopword(w) && (*w == stem || *w == file_name(&path) || file_stem(w) == stem)
+        })
     {
         return true;
     }
@@ -1608,6 +1784,8 @@ fn classify_noise(spans: &mut [SpanCand], root: &Path, query: &str) {
             } else {
                 NOISE_GENERATED
             }
+        } else if is_manifest_or_doc(&s.path) && !named {
+            NOISE_DOC
         } else if is_test_or_fixture(&s.path) && !mentions_tests && !named {
             NOISE_TEST
         } else {
@@ -1641,12 +1819,347 @@ fn cmp_score_desc(a: &SpanCand, b: &SpanCand) -> std::cmp::Ordering {
         .cmp(&b.noise)
         .then_with(|| rank_tier(a).cmp(&rank_tier(b)))
         .then_with(|| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            let sb = b.score + f64::from(b.term_hits) * 3.0;
+            let sa = a.score + f64::from(a.term_hits) * 3.0;
+            sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
         })
         .then_with(|| a.path.cmp(&b.path))
         .then_with(|| a.start_line.cmp(&b.start_line))
+}
+
+/// Terms long enough to be a mechanism word. "hash" is 4 letters and is the
+/// whole question for password hashing. Instruction words of that length are
+/// stopwords, so they never become terms.
+fn coverage_terms(plan: &QueryPlan) -> Vec<String> {
+    let mut terms = Vec::new();
+    let fts_words: Vec<&str> = plan.fts_query.split_whitespace().collect();
+    for raw in plan.symbol_terms.iter().map(String::as_str).chain(fts_words) {
+        let token = raw.to_ascii_lowercase();
+        if token.len() >= 4 && !is_stopword(&token) {
+            push_unique(&mut terms, token);
+        }
+    }
+    terms
+}
+
+fn words_in(text: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            cur.push(c.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            push_word(&mut set, &cur);
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        push_word(&mut set, &cur);
+    }
+    set
+}
+
+fn push_word(set: &mut HashSet<String>, word: &str) {
+    if word.len() >= 4 {
+        set.insert(word.to_string());
+    }
+    for part in word.split('_') {
+        if part.len() >= 4 {
+            set.insert(part.to_string());
+        }
+    }
+}
+
+fn line_slice(text: &str, start: u32, end: u32) -> String {
+    let start = start.max(1) as usize;
+    let end = (end.max(start as u32) as usize).max(start);
+    text.lines()
+        .skip(start - 1)
+        .take(end - start + 1)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn span_words(span: &SpanCand, files: &mut HashMap<String, String>, root: &Path) -> HashSet<String> {
+    if span.path.starts_with("git://") {
+        return words_in(span.prequoted.as_deref().unwrap_or(""));
+    }
+    if !files.contains_key(&span.path) {
+        let text = std::fs::read_to_string(root.join(&span.path)).unwrap_or_default();
+        files.insert(span.path.clone(), text);
+    }
+    let mut words = words_in(&line_slice(&files[&span.path], span.start_line, span.end_line));
+    if let Some(name) = &span.symbol {
+        words.extend(words_in(name));
+    }
+    words
+}
+
+fn annotate_coverage(spans: &mut [SpanCand], root: &Path, plan: &QueryPlan) {
+    let terms = coverage_terms(plan);
+    if terms.is_empty() || spans.is_empty() {
+        return;
+    }
+    let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+    let mut files = HashMap::new();
+    for span in spans.iter_mut() {
+        let words = span_words(span, &mut files, root);
+        let stems = stem_set_of_words(&words);
+        span.term_hits = term_stems
+            .iter()
+            .filter(|stems_of_term| stems_of_term.iter().any(|s| stems.contains(s)))
+            .count() as u32;
+    }
+}
+
+/// Inflections of one word: the word itself, a trailing plural, and -ed/-ing.
+fn stem_set(word: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let w = word.to_ascii_lowercase();
+    let mut push = |s: String| {
+        if s.len() >= 4 {
+            out.insert(s);
+        }
+    };
+    push(w.clone());
+    if w.len() >= 5 && w.ends_with('s') && !w.ends_with("ss") {
+        push(w[..w.len() - 1].to_string());
+    }
+    if w.len() >= 5 && w.ends_with("ed") {
+        let base = &w[..w.len() - 2];
+        push(base.to_string());
+        push(format!("{base}e"));
+    }
+    if w.len() >= 6 && w.ends_with("ing") {
+        let base = &w[..w.len() - 3];
+        push(base.to_string());
+        push(format!("{base}e"));
+    }
+    out
+}
+
+fn stem_set_of_words(words: &HashSet<String>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for word in words {
+        out.extend(stem_set(word));
+    }
+    out
+}
+
+fn line_term_score(line: &str, term_stems: &[HashSet<String>]) -> u32 {
+    let words = words_in(line);
+    if words.is_empty() {
+        return 0;
+    }
+    let stems = stem_set_of_words(&words);
+    term_stems
+        .iter()
+        .filter(|stems_of_term| stems_of_term.iter().any(|s| stems.contains(s)))
+        .count() as u32
+}
+
+fn is_excerpt_symbol(h: &SymbolHit) -> bool {
+    h.name != "<file>"
+        && !matches!(
+            h.kind,
+            SymbolKind::Heading | SymbolKind::Selector | SymbolKind::Module
+        )
+}
+
+/// Smallest real symbol that contains `best_line`, extended up to
+/// `EXCERPT_LOOKBACK` lines so a module-level constant just above the
+/// function stays in the span. `DUMMY_HASH` sits above `authenticate`.
+fn symbol_holding_line(
+    symbols: &[SymbolHit],
+    scores: &[u32],
+    best_line: u32,
+) -> Option<(u32, u32, String, String)> {
+    let holder = symbols
+        .iter()
+        .filter(|h| {
+            is_excerpt_symbol(h)
+                && h.start_line <= best_line
+                && h.end_line >= best_line
+                && h.end_line.saturating_sub(h.start_line) <= 60
+        })
+        .min_by_key(|h| h.end_line.saturating_sub(h.start_line))?;
+    let floor = holder.start_line.saturating_sub(EXCERPT_LOOKBACK).max(1);
+    let mut start = holder.start_line;
+    for line_no in floor..holder.start_line {
+        let idx = (line_no as usize).saturating_sub(1);
+        if scores.get(idx).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let inside_other = symbols.iter().any(|o| {
+            is_excerpt_symbol(o)
+                && (o.start_line != holder.start_line || o.name != holder.name)
+                && o.end_line < holder.start_line
+                && o.start_line <= line_no
+                && o.end_line >= line_no
+        });
+        if !inside_other {
+            start = line_no;
+            break;
+        }
+    }
+    Some((
+        start,
+        holder.end_line.max(holder.start_line),
+        holder.name.clone(),
+        holder.kind.as_str().to_string(),
+    ))
+}
+
+fn blank_span(
+    path: &str,
+    start: u32,
+    end: u32,
+    symbol: Option<String>,
+    kind: Option<String>,
+) -> SpanCand {
+    SpanCand {
+        path: path.to_string(),
+        start_line: start,
+        end_line: end,
+        symbol,
+        kind,
+        why: BTreeSet::new(),
+        fts_norm: 0.0,
+        neighbor_high: false,
+        neighbor_low: false,
+        alias_hits: 0,
+        score: 0.0,
+        prequoted: None,
+        noise: 0,
+        term_hits: 0,
+    }
+}
+
+/// The lines in a file that actually contain the question's words, snapped to
+/// the function that holds them when that function is small. Name matching
+/// misses `authenticate` when the question says "password hash".
+fn excerpt_span(
+    root: &Path,
+    store: &Store,
+    path: &str,
+    terms: &[String],
+) -> Result<Vec<SpanCand>, Error> {
+    if terms.is_empty() || path.starts_with("git://") {
+        return Ok(Vec::new());
+    }
+    let text = match std::fs::read_to_string(root.join(path)) {
+        Ok(text) => text,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let term_stems: Vec<HashSet<String>> = terms.iter().map(|term| stem_set(term)).collect();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+    let scores: Vec<u32> = lines
+        .iter()
+        .map(|line| line_term_score(line, &term_stems))
+        .collect();
+    let Some((best_idx, best_score)) = scores
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, score)| (*score, std::cmp::Reverse(*i)))
+    else {
+        return Ok(Vec::new());
+    };
+    if *best_score == 0 {
+        return Ok(Vec::new());
+    }
+    let symbols = store.lookup_symbols_in_path(path, CAP_SYMBOLS)?;
+    let best_line = (best_idx as u32) + 1;
+    // A wide window swallows every helper that shares one word. Keep the
+    // function that holds the best line, plus a constant sitting just above it.
+    if let Some((start, end, symbol_name, kind)) = symbol_holding_line(&symbols, &scores, best_line)
+    {
+        return Ok(vec![blank_span(
+            path,
+            start,
+            end,
+            Some(symbol_name),
+            Some(kind),
+        )]);
+    }
+    let mut out = Vec::new();
+    // An import can tie the function that actually uses the words
+    // (`from security import verify_password` vs `authenticate`). Quote the
+    // function too. The import stays in the window below so a module-level
+    // setup such as Argon2 is not replaced by the two-line wrapper.
+    if let Some(idx) = scores.iter().enumerate().find_map(|(i, score)| {
+        if *score != *best_score || i == best_idx {
+            return None;
+        }
+        let line_no = (i as u32) + 1;
+        symbol_holding_line(&symbols, &scores, line_no).map(|_| i)
+    }) {
+        if let Some((start, end, symbol_name, kind)) =
+            symbol_holding_line(&symbols, &scores, (idx as u32) + 1)
+        {
+            out.push(blank_span(path, start, end, Some(symbol_name), Some(kind)));
+        }
+    }
+    let mut lo = best_idx;
+    let mut hi = best_idx;
+    loop {
+        let mut grew = false;
+        for (i, score) in scores.iter().enumerate() {
+            if *score == 0 {
+                continue;
+            }
+            let near = i + EXCERPT_GAP as usize >= lo && i <= hi + EXCERPT_GAP as usize;
+            if !near {
+                continue;
+            }
+            if i < lo {
+                lo = i;
+                grew = true;
+            }
+            if i > hi {
+                hi = i;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    if hi - lo + 1 > EXCERPT_MAX_LINES as usize {
+        let half = (EXCERPT_MAX_LINES as usize) / 2;
+        lo = best_idx.saturating_sub(half);
+        hi = (lo + EXCERPT_MAX_LINES as usize - 1).min(lines.len() - 1);
+        lo = hi.saturating_sub(EXCERPT_MAX_LINES as usize - 1);
+    }
+    let start = (lo as u32) + 1;
+    let end = (hi as u32) + 1;
+    let symbol = symbols
+        .iter()
+        .filter(|h| {
+            h.name != "<file>"
+                && !matches!(
+                    h.kind,
+                    SymbolKind::Heading | SymbolKind::Selector | SymbolKind::Module
+                )
+                && h.start_line <= start
+                && h.end_line >= end
+                && h.end_line.saturating_sub(h.start_line) <= 60
+        })
+        .min_by_key(|h| h.end_line.saturating_sub(h.start_line));
+    let (start, end, symbol_name, kind) = if let Some(h) = symbol {
+        (
+            h.start_line,
+            h.end_line.max(h.start_line),
+            Some(h.name.clone()),
+            Some(h.kind.as_str().to_string()),
+        )
+    } else {
+        (start, end, None, None)
+    };
+    out.push(blank_span(path, start, end, symbol_name, kind));
+    Ok(out)
 }
 
 fn fill_items(
@@ -2020,7 +2533,7 @@ fn rescore_path_basename_beats_fts_only() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
-        noise: 0,
+        noise: 0, term_hits: 0,
     };
     let mut ui = SpanCand {
         path: "RemoveTagsDialog.tsx".into(),
@@ -2039,7 +2552,7 @@ fn rescore_path_basename_beats_fts_only() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
-        noise: 0,
+        noise: 0, term_hits: 0,
     };
     let hints: Vec<String> = vec![];
     let top = HashSet::new();
@@ -2070,7 +2583,7 @@ fn span_matches_query_uses_stem_or_symbol() {
         alias_hits: 0,
         score: 0.0,
         prequoted: None,
-        noise: 0,
+        noise: 0, term_hits: 0,
     };
     let tokens = vec!["trash".into()];
     assert!(!span_matches_query(&span, &tokens));

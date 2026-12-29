@@ -3,6 +3,9 @@ use crate::types::ContextPackage;
 /// One-line nudge shown when most matching spans were omitted as stale.
 pub const STALE_INDEX_WARNING: &str = "warning: index is stale (most matching spans changed since indexing); run `engram index` before building on this context.";
 
+/// Closing line of a text package. Counted in the budget.
+const ANSWER_FROM_SPANS: &str = "If these spans state the mechanism, answer and stop. Do not grep.\n";
+
 /// `Some(STALE_INDEX_WARNING)` when `stats.stale_index` is set, else `None`.
 pub fn stale_warning(pkg: &ContextPackage) -> Option<&'static str> {
     pkg.stats.stale_index.then_some(STALE_INDEX_WARNING)
@@ -49,6 +52,8 @@ pub fn render_digest(pkg: &ContextPackage) -> String {
         }
         out.push_str("```\n");
     }
+    out.push('\n');
+    out.push_str(ANSWER_FROM_SPANS);
     out
 }
 
@@ -80,6 +85,8 @@ pub fn render_compact(pkg: &ContextPackage) -> String {
             out.push('\n');
         }
     }
+    out.push('\n');
+    out.push_str(ANSWER_FROM_SPANS);
     out
 }
 
